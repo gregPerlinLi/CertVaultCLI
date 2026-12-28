@@ -14,9 +14,10 @@ cargo run --release
 |---|---|---|
 | `--lang en\|zh` | `CVCLI_LANG` | Language, follows the system by default |
 | `--theme dark\|light` | `CVCLI_THEME` | Color theme, follows the terminal when it says so |
+| `--color truecolor\|256\|none` | `CVCLI_COLOR` | Colors, detected by default |
 | `--reduced-motion` | `CVCLI_REDUCED_MOTION=true` | No animations |
 
-Everything works with the keyboard and the mouse. `Ctrl+P` opens the commands, `?` shows the shortcuts. Terminals without true color get 256 colors, and `NO_COLOR` is respected.
+Everything works with the keyboard and the mouse. `Ctrl+P` opens the commands, `?` shows the shortcuts. The terminal is asked whether it shows true color, which also works over SSH; otherwise 256 colors are used, with gray instead of deep blue backgrounds. Set `--color truecolor` if yours is not recognized. `NO_COLOR` is respected.
 
 ## License
 

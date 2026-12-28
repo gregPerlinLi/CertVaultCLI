@@ -1,4 +1,5 @@
 mod app;
+mod color;
 mod demo;
 mod logo;
 mod sky;
@@ -26,6 +27,14 @@ enum ThemeArg {
     Light,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum ColorArg {
+    Truecolor,
+    #[value(name = "256")]
+    Ansi256,
+    None,
+}
+
 /// CertVault in the terminal (interface prototype with fictional data)
 #[derive(Parser)]
 #[command(name = "cvcli", version)]
@@ -36,6 +45,9 @@ struct Args {
     /// Color theme
     #[arg(long, value_enum, env = "CVCLI_THEME")]
     theme: Option<ThemeArg>,
+    /// Colors to use, detected by default
+    #[arg(long, value_enum, env = "CVCLI_COLOR")]
+    color: Option<ColorArg>,
     /// Show everything without animations
     #[arg(long, env = "CVCLI_REDUCED_MOTION")]
     reduced_motion: bool,
@@ -58,16 +70,6 @@ fn system_mode() -> Mode {
     }
 }
 
-fn color_depth() -> Depth {
-    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
-        return Depth::Mono;
-    }
-    match std::env::var("COLORTERM").as_deref() {
-        Ok("truecolor" | "24bit") => Depth::TrueColor,
-        _ => Depth::Ansi256,
-    }
-}
-
 fn main() -> io::Result<()> {
     let args = Args::parse();
     let lang = match args.lang {
@@ -80,10 +82,17 @@ fn main() -> io::Result<()> {
         Some(ThemeArg::Light) => Mode::Light,
         None => system_mode(),
     };
-    let mut app = App::new(lang, Theme::new(mode, color_depth()), args.reduced_motion);
-
     // Also restores the terminal after a panic
     let mut terminal = ratatui::init();
+    let depth = match args.color {
+        Some(ColorArg::Truecolor) => Depth::TrueColor,
+        Some(ColorArg::Ansi256) => Depth::Ansi256,
+        Some(ColorArg::None) => Depth::Mono,
+        None => color::detect(),
+    };
+    // crossterm drops all colors on its own when NO_COLOR is set
+    crossterm::style::force_color_output(depth != Depth::Mono);
+    let mut app = App::new(lang, Theme::new(mode, depth), args.reduced_motion);
     let result = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste).and_then(|()| run(&mut terminal, &mut app));
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
