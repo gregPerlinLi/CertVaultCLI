@@ -6,6 +6,7 @@ stages:
   - build
   - release
 
+# main is protected on GitHub and is merged there with a pull request of its own
 github-mirror:
   stage: mirror
   image:
@@ -39,7 +40,7 @@ github-mirror:
       exit 1
   allow_failure: true
   rules:
-    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_TAG =~ /^v/'
+    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_TAG =~ /^v/'
 
 .rust:
   image: docker.sparkcr.cn/messense/cargo-zigbuild:latest
