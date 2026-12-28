@@ -69,15 +69,16 @@ fn load(ctx: &Context, path: &Path) -> Result<Bundle> {
 }
 
 fn load_all(ctx: &Context, paths: &[PathBuf]) -> Result<Bundle> {
-    let mut all = Bundle::default();
-    for path in paths {
-        let one = load(ctx, path)?;
-        all.certs.extend(one.certs);
-        all.key = one.key.or(all.key);
-    }
-    let public = all.key.as_ref().and_then(|k| k.public.clone());
-    all.certs = bundle::order(all.certs, public.as_deref());
-    Ok(all)
+    Ok(bundle::merge(paths.iter().map(|p| load(ctx, p)).collect::<Result<_>>()?))
+}
+
+/// One certificate or key of a result, for the commands and the interface
+#[derive(Clone, Debug)]
+pub struct Section {
+    pub title: String,
+    pub tone: Tone,
+    pub status: String,
+    pub facts: Vec<(&'static str, String)>,
 }
 
 /// Whether the second certificate signed the first; `None` when the algorithm is not supported
@@ -135,32 +136,38 @@ pub fn run(ctx: &Context, command: ToolCommand) -> Result<()> {
         ToolCommand::Inspect { file } => inspect(ctx, &load(ctx, &file)?),
         ToolCommand::Chain { files } => chain(ctx, &load_all(ctx, &files)?.certs),
         ToolCommand::Match { cert, key } => {
-            let certs = load(ctx, &cert)?.certs;
-            let name = |p: &Path| p.display().to_string();
-            let cert = certs.first().ok_or_else(|| {
-                let file = name(&cert);
-                Error::failed(tr!("{file} contains no certificate", "{file} 中没有证书"))
-            })?;
-            let key = load(ctx, &key)?.key.ok_or_else(|| {
-                let file = name(&key);
-                Error::failed(tr!("{file} contains no private key", "{file} 中没有私钥"))
-            })?;
-            match key.fits(cert) {
-                Some(true) => {
-                    let text = ctx.t("The private key belongs to the certificate", "私钥与证书匹配");
-                    ctx.done(json!({"match": true}), text);
-                    Ok(())
-                }
-                Some(false) => {
-                    Err(Error::failed(tr!("The private key does not belong to the certificate", "私钥与证书不匹配")))
-                }
-                None => Err(unknown_public_key()),
-            }
+            matching(&load(ctx, &cert)?, &load(ctx, &key)?)?;
+            ctx.done(json!({"match": true}), ctx.t("The private key belongs to the certificate", "私钥与证书匹配"));
+            Ok(())
         }
         ToolCommand::Convert { files, to, out, legacy, password_file } => {
             let all = load_all(ctx, &files)?;
-            convert(ctx, &all, to, &out, legacy, password_file.as_deref())
+            convertible(&all, to)?;
+            let password = password_for_file(ctx, to, all.key.is_some(), password_file.as_deref())?;
+            let written = convert(&all, to, &out, legacy, password.as_deref())?;
+            ctx.done(json!({"files": written}), ctx.t("Converted", "已转换"));
+            list_files(ctx, &written);
+            Ok(())
         }
+    }
+}
+
+/// An error says why the key does not belong to the certificate
+pub fn matching(cert: &Bundle, key: &Bundle) -> Result<()> {
+    let cert = cert
+        .certs
+        .first()
+        .ok_or_else(|| Error::failed(tr!("The first file contains no certificate", "第一个文件中没有证书")))?;
+    let key = key
+        .key
+        .as_ref()
+        .ok_or_else(|| Error::failed(tr!("The second file contains no private key", "第二个文件中没有私钥")))?;
+    match key.fits(cert) {
+        Some(true) => Ok(()),
+        Some(false) => {
+            Err(Error::failed(tr!("The private key does not belong to the certificate", "私钥与证书不匹配")))
+        }
+        None => Err(unknown_public_key()),
     }
 }
 
@@ -186,108 +193,158 @@ fn inspect(ctx: &Context, found: &Bundle) -> Result<()> {
         }));
         return Ok(());
     }
-    for info in &infos {
-        let (tone, left) = state(ctx, info);
-        let name = if info.common_name.is_empty() { &info.subject_text } else { &info.common_name };
-        out(&format!("\n  {}  {}\n\n", style::out(Tone::Bold, name), style::out(tone, &format!("● {left}"))));
-        let kind = if info.ca { ctx.t("CA certificate", "CA 证书") } else { ctx.t("Certificate", "证书") };
-        style::facts(&[
-            (ctx.t("Type", "类型"), format!("{kind} ({})", found.format)),
-            (ctx.t("Subject", "主体"), info.subject_text.clone()),
-            (ctx.t("Issuer", "签发者"), info.issuer_text.clone()),
-            (ctx.t("Names", "备用名称"), info.names.join(ctx.t(", ", "、"))),
-            (ctx.t("Valid", "有效期"), format!("{} – {}", ctx.date(info.not_before), ctx.date(info.not_after))),
-            (ctx.t("Key", "密钥"), info.algorithm.clone()),
-            (ctx.t("Serial", "序列号"), info.serial.clone()),
-            ("SHA-256", info.sha256.clone()),
-        ]);
-    }
-    if let Some(key) = &found.key {
-        let (tone, text) = match fits {
-            Some(true) => (Tone::Good, ctx.t("belongs to the certificate", "与证书匹配")),
-            Some(false) => (Tone::Bad, ctx.t("does not belong to the certificate", "与证书不匹配")),
-            None => (Tone::Faint, ""),
-        };
-        out(&format!("\n  {}  {}\n\n", style::out(Tone::Bold, ctx.t("Private key", "私钥")), style::out(tone, text)));
-        style::facts(&[(ctx.t("Key", "密钥"), key_name(key))]);
+    for s in sections(ctx, found)? {
+        out(&format!("\n  {}  {}\n\n", style::out(Tone::Bold, &s.title), style::out(s.tone, &s.status)));
+        style::facts(&s.facts);
     }
     out("\n");
     Ok(())
 }
 
-fn chain(ctx: &Context, certs: &[Vec<u8>]) -> Result<()> {
+fn title(info: &x509::Info) -> String {
+    if info.common_name.is_empty() { info.subject_text.clone() } else { info.common_name.clone() }
+}
+
+pub fn sections(ctx: &Context, found: &Bundle) -> Result<Vec<Section>> {
+    let mut all = Vec::new();
+    for cert in &found.certs {
+        let info = x509::read_der(cert)?;
+        let (tone, left) = state(ctx, &info);
+        let kind = if info.ca { ctx.t("CA certificate", "CA 证书") } else { ctx.t("Certificate", "证书") };
+        all.push(Section {
+            title: title(&info),
+            tone,
+            status: format!("● {left}"),
+            facts: vec![
+                (ctx.t("Type", "类型"), format!("{kind} ({})", found.format)),
+                (ctx.t("Subject", "主体"), info.subject_text.clone()),
+                (ctx.t("Issuer", "签发者"), info.issuer_text.clone()),
+                (ctx.t("Names", "备用名称"), info.names.join(ctx.t(", ", "、"))),
+                (ctx.t("Valid", "有效期"), format!("{} – {}", ctx.date(info.not_before), ctx.date(info.not_after))),
+                (ctx.t("Key", "密钥"), info.algorithm.clone()),
+                (ctx.t("Serial", "序列号"), info.serial.clone()),
+                ("SHA-256", info.sha256.clone()),
+            ],
+        });
+    }
+    if let Some(key) = &found.key {
+        let (tone, text) = match found.certs.first().and_then(|c| key.fits(c)) {
+            Some(true) => (Tone::Good, ctx.t("belongs to the certificate", "与证书匹配")),
+            Some(false) => (Tone::Bad, ctx.t("does not belong to the certificate", "与证书不匹配")),
+            None => (Tone::Faint, ""),
+        };
+        all.push(Section {
+            title: ctx.t("Private key", "私钥").into(),
+            tone,
+            status: text.into(),
+            facts: vec![(ctx.t("Key", "密钥"), key_name(key))],
+        });
+    }
+    Ok(all)
+}
+
+pub struct Checked {
+    infos: Vec<x509::Info>,
+    /// Whether each certificate is signed by the next one, the last one by itself
+    links: Vec<Option<bool>>,
+    roots: Vec<bool>,
+    status: &'static str,
+}
+
+pub fn check(certs: &[Vec<u8>]) -> Result<Checked> {
     let infos = certs.iter().map(|c| x509::read_der(c)).collect::<Result<Vec<_>>>()?;
     if infos.is_empty() {
         return Err(Error::failed(tr!("No certificates found", "没有找到证书")));
     }
-    // Whether each certificate is signed by the next one, the last one by itself
     let links: Vec<Option<bool>> =
         (0..certs.len()).map(|i| signed_by(&certs[i], certs.get(i + 1).unwrap_or(&certs[i]))).collect();
     let last = certs.len() - 1;
-    let complete = bundle::self_signed(&certs[last]);
+    let roots: Vec<bool> = certs.iter().map(|c| bundle::self_signed(c)).collect();
+    let complete = roots[last];
     let broken = links[..last].contains(&Some(false)) || (complete && links[last] == Some(false));
-    let expired = infos.iter().any(|i| days_left(i.not_after) < 0);
     let status = if broken {
         "broken"
-    } else if expired {
+    } else if infos.iter().any(|i| days_left(i.not_after) < 0) {
         "expired"
     } else if complete {
         "complete"
     } else {
         "incomplete"
     };
-    if ctx.json {
-        let list = infos.iter().enumerate().map(|(i, info)| {
-            let mut v = cert_json(info);
-            v["signatureValid"] = if i < last || complete { json!(links[i]) } else { Value::Null };
-            v
-        });
-        ctx.print(&json!({"status": status, "chain": list.collect::<Vec<_>>()}));
-    } else {
-        out("\n");
-        for (i, info) in infos.iter().enumerate().rev() {
-            let mark = if bundle::self_signed(&certs[i]) {
+    Ok(Checked { infos, links, roots, status })
+}
+
+impl Checked {
+    /// From the root down; the status tells about the signature by the certificate above
+    pub fn sections(&self, ctx: &Context) -> Vec<Section> {
+        let mut all = Vec::new();
+        for (i, info) in self.infos.iter().enumerate().rev() {
+            let mark = if self.roots[i] {
                 "◉"
             } else if info.ca {
                 "◆"
             } else {
                 "✦"
             };
-            let (tone, left) = state(ctx, info);
-            let name = if info.common_name.is_empty() { &info.subject_text } else { &info.common_name };
-            out(&format!(
-                "  {} {}  {}\n",
-                style::out(Tone::Accent, mark),
-                style::out(Tone::Bold, name),
-                style::out(tone, &left)
-            ));
-            if i > 0 {
-                let (tone, line) = match links[i - 1] {
+            let (tone, status) = state(ctx, info);
+            let mut facts = Vec::new();
+            if i + 1 < self.infos.len() {
+                let text = match self.links[i] {
+                    Some(true) => ctx.t("valid", "有效"),
+                    Some(false) => ctx.t("does not match", "不匹配"),
+                    None => ctx.t("not checked", "无法检查"),
+                };
+                facts.push((ctx.t("Signature", "签名"), text.to_string()));
+            }
+            all.push(Section { title: format!("{mark} {}", title(info)), tone, status, facts });
+        }
+        all
+    }
+
+    pub fn verdict(&self) -> Result<String> {
+        match self.status {
+            "broken" => Err(Error::failed(tr!("The chain is broken", "证书链有断裂"))),
+            "expired" => Err(Error::failed(tr!("A certificate of the chain has expired", "证书链中有证书已过期"))),
+            "complete" => Ok(tr!("The chain is complete up to its root", "证书链完整，包含根证书")),
+            _ => {
+                let missing = self.infos.last().map_or("", |i| &i.issuer_text);
+                Ok(tr!("The chain is valid. Not included: {missing}", "证书链有效，未包含：{missing}"))
+            }
+        }
+    }
+}
+
+fn chain(ctx: &Context, certs: &[Vec<u8>]) -> Result<()> {
+    let checked = check(certs)?;
+    let last = certs.len() - 1;
+    if ctx.json {
+        let list = checked.infos.iter().enumerate().map(|(i, info)| {
+            let mut v = cert_json(info);
+            v["signatureValid"] = if i < last || checked.roots[last] { json!(checked.links[i]) } else { Value::Null };
+            v
+        });
+        ctx.print(&json!({"status": checked.status, "chain": list.collect::<Vec<_>>()}));
+    } else {
+        out("\n");
+        for (n, s) in checked.sections(ctx).iter().enumerate() {
+            if n > 0 {
+                let (tone, line) = match checked.links[last - n] {
                     Some(true) => (Tone::Good, "│"),
                     Some(false) => (Tone::Bad, ctx.t("╳ signature does not match", "╳ 签名不匹配")),
                     None => (Tone::Faint, ctx.t("┆ signature not checked", "┆ 无法检查签名")),
                 };
                 out(&format!("  {}\n", style::out(tone, line)));
             }
+            out(&format!("  {}  {}\n", style::out(Tone::Bold, &s.title), style::out(s.tone, &s.status)));
         }
         out("\n");
     }
-    match status {
-        "broken" => Err(Error::failed(tr!("The chain is broken", "证书链有断裂"))),
-        "expired" => Err(Error::failed(tr!("A certificate of the chain has expired", "证书链中有证书已过期"))),
-        "complete" => {
-            ctx.note(ctx.t("The chain is complete up to its root", "证书链完整，包含根证书"));
-            Ok(())
-        }
-        _ => {
-            let missing = &infos[last].issuer_text;
-            ctx.note(&tr!("The chain is valid. Not included: {missing}", "证书链有效，未包含：{missing}"));
-            Ok(())
-        }
-    }
+    ctx.note(&checked.verdict()?);
+    Ok(())
 }
 
-fn convert(ctx: &Context, all: &Bundle, to: Format, dir: &Path, legacy: bool, password: Option<&Path>) -> Result<()> {
+/// Checked before a password is asked for
+pub fn convertible(all: &Bundle, to: Format) -> Result<()> {
     if all.certs.is_empty() && !(all.key.is_some() && matches!(to, Format::Pem | Format::Der)) {
         return Err(Error::new(Kind::Usage, tr!("This format needs a certificate", "这种格式需要证书"))
             .hint(tr!("Add the file with the certificate", "请加上证书文件")));
@@ -300,27 +357,33 @@ fn convert(ctx: &Context, all: &Bundle, to: Format, dir: &Path, legacy: bool, pa
             )));
         }
     }
-    let password = password_for_file(ctx, to, all.key.is_some(), password)?;
+    Ok(())
+}
+
+pub fn convert(all: &Bundle, to: Format, dir: &Path, legacy: bool, password: Option<&str>) -> Result<Vec<PathBuf>> {
+    convertible(all, to)?;
     let mut chain = all.certs.clone();
     let root = if chain.len() > 1 && chain.last().is_some_and(|c| bundle::self_signed(c)) { chain.pop() } else { None };
-    let new = if chain.is_empty() {
-        let key = all.key.as_ref().expect("checked above");
-        let pem = to == Format::Pem && password.is_none();
-        let (name, content) =
-            if pem { ("privkey.pem", key.pem().into_bytes()) } else { ("privkey.der", key.der.clone()) };
-        vec![formats::File { name, content, mode: files::SECRET }]
-    } else {
-        let identifier =
-            formats::apple_identifier("", &x509::read_der(&chain[0])?.sha256.replace(':', "")[..32].to_lowercase());
-        let content = Content {
-            chain: &chain,
-            root: root.as_deref(),
-            key: all.key.as_ref(),
-            password: password.as_deref(),
-            legacy,
-            identifier: &identifier,
-        };
-        formats::files(to, &content)?
+    let id = chain.first().map(|c| x509::read_der(c)).transpose()?;
+    let id = id.map_or(String::new(), |i| i.sha256.replace(':', "")[..32].to_lowercase());
+    let content = Content {
+        chain: &chain,
+        root: root.as_deref(),
+        key: all.key.as_ref(),
+        password,
+        legacy,
+        identifier: &formats::apple_identifier("", &id),
+    };
+    let new = match &all.key {
+        // Only a key
+        Some(key) if chain.is_empty() => {
+            let (name, content) = match to {
+                Format::Der => ("privkey.der", key.der.clone()),
+                _ => ("privkey.pem", formats::key_pem(&content)?.unwrap_or_default().into_bytes()),
+            };
+            vec![formats::File { name, content, mode: files::SECRET }]
+        }
+        _ => formats::files(to, &content)?,
     };
     let mut written = Vec::new();
     for file in new {
@@ -328,7 +391,5 @@ fn convert(ctx: &Context, all: &Bundle, to: Format, dir: &Path, legacy: bool, pa
         files::write(&path, &file.content, file.mode)?;
         written.push(path);
     }
-    ctx.done(json!({"files": written}), ctx.t("Converted", "已转换"));
-    list_files(ctx, &written);
-    Ok(())
+    Ok(written)
 }

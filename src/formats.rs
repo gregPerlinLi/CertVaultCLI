@@ -133,7 +133,7 @@ pub fn files(format: Format, c: &Content) -> Result<Vec<File>> {
 }
 
 /// Encrypted when there is a password
-fn key_pem(c: &Content) -> Result<Option<String>> {
+pub fn key_pem(c: &Content) -> Result<Option<String>> {
     let Some(key) = c.key else { return Ok(None) };
     let Some(password) = c.password else { return Ok(Some(key.pem())) };
     let failed = |_| Error::failed(tr!("The private key could not be encrypted", "私钥加密失败"));

@@ -226,6 +226,18 @@ fn pkcs7(data: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(der::items(certs.value)?.iter().map(|c| c.raw.to_vec()).collect())
 }
 
+/// The content of several files as one
+pub fn merge(all: Vec<Bundle>) -> Bundle {
+    let mut out = Bundle::default();
+    for one in all {
+        out.certs.extend(one.certs);
+        out.key = one.key.or(out.key);
+    }
+    let public = out.key.as_ref().and_then(|k| k.public.clone());
+    out.certs = order(out.certs, public.as_deref());
+    out
+}
+
 /// Leaf first and each issuer after what it signed; what does not belong to the chain comes last
 pub fn order(certs: Vec<Vec<u8>>, key: Option<&[u8]>) -> Vec<Vec<u8>> {
     let names = |c: &[u8]| {

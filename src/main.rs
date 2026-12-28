@@ -10,11 +10,13 @@ mod cli;
 mod color;
 mod completion;
 mod config;
-mod demo;
+mod data;
 mod der;
+mod dialogs;
 mod error;
 mod files;
 mod formats;
+mod forms;
 mod login;
 mod logo;
 mod renew;
@@ -57,7 +59,7 @@ enum ColorArg {
     None,
 }
 
-/// CertVault in the terminal. Without a command, the interface opens (still a prototype with fictional data)
+/// CertVault in the terminal. Without a command, the interface opens
 #[derive(Parser)]
 #[command(name = "cvcli", version)]
 struct Args {
@@ -123,6 +125,7 @@ fn main() -> std::process::ExitCode {
         None => system_lang(),
     };
     lang::set(lang);
+    cli::local(time::OffsetDateTime::now_utc());
     clap_complete::CompleteEnv::with_factory(usage::command).var(completion::VARIABLE).bin("cvcli").complete();
     let depth = early(&arguments, "--color", "CVCLI_COLOR").map(|c| match c {
         ColorArg::Truecolor => Depth::TrueColor,
@@ -135,8 +138,8 @@ fn main() -> std::process::ExitCode {
         Ok(args) => args,
         Err(e) => return std::process::ExitCode::from(usage::report(&e, &arguments)),
     };
+    let context = cli::Context { lang, json: args.json, server: args.server, still: args.reduced_motion };
     if let Some(command) = args.command {
-        let context = cli::Context { lang, json: args.json, server: args.server, still: args.reduced_motion };
         return match cli::run(&context, command) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => {
@@ -159,7 +162,8 @@ fn main() -> std::process::ExitCode {
     let depth = depth.unwrap_or_else(color::detect);
     // crossterm drops all colors on its own when NO_COLOR is set
     crossterm::style::force_color_output(depth != Depth::Mono);
-    let mut app = App::new(lang, Theme::new(mode, depth), args.reduced_motion);
+    let mut app = App::new(context, Theme::new(mode, depth));
+    app.connect();
     let result =
         execute!(stdout(), EnableMouseCapture, EnableBracketedPaste).and_then(|()| run(&mut terminal, &mut app));
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);

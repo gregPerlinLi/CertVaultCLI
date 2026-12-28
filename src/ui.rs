@@ -7,12 +7,12 @@ use ratatui::style::{Color, Modifier, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::*;
-use crate::demo::{self, Phase};
-use crate::logo;
+use crate::data::Phase;
 use crate::sky::{self, Body};
 use crate::theme::{Theme, blend};
+use crate::{dialogs, logo};
 
-type Rgb = (u8, u8, u8);
+pub type Rgb = (u8, u8, u8);
 
 /// Cuts to a width in cells; Chinese characters take two
 pub fn fit(s: &str, width: u16) -> String {
@@ -34,20 +34,20 @@ pub fn fit(s: &str, width: u16) -> String {
     out
 }
 
-fn cells(s: &str) -> u16 {
+pub fn cells(s: &str) -> u16 {
     s.width() as u16
 }
 
-struct Painter<'a> {
-    buf: &'a mut Buffer,
-    th: Theme,
-    lang: Lang,
+pub struct Painter<'a> {
+    pub buf: &'a mut Buffer,
+    pub th: Theme,
+    pub lang: Lang,
     hits: Vec<(Rect, Action)>,
     mouse: Option<(u16, u16)>,
 }
 
 impl Painter<'_> {
-    fn fill(&mut self, r: Rect, bg: Rgb) {
+    pub fn fill(&mut self, r: Rect, bg: Rgb) {
         let r = r.intersection(self.buf.area);
         let (fg, bg) = (self.th.color(self.th.ink), self.th.color(bg));
         for y in r.y..r.bottom() {
@@ -59,15 +59,15 @@ impl Painter<'_> {
     }
 
     /// Writes at most `width` cells and returns the used ones; the background stays
-    fn text(&mut self, x: u16, y: u16, width: u16, s: &str, color: Rgb) -> u16 {
+    pub fn text(&mut self, x: u16, y: u16, width: u16, s: &str, color: Rgb) -> u16 {
         self.styled(x, y, width, s, Style::new().fg(self.th.color(color)))
     }
 
-    fn bold(&mut self, x: u16, y: u16, width: u16, s: &str, color: Rgb) -> u16 {
+    pub fn bold(&mut self, x: u16, y: u16, width: u16, s: &str, color: Rgb) -> u16 {
         self.styled(x, y, width, s, Style::new().fg(self.th.color(color)).add_modifier(Modifier::BOLD))
     }
 
-    fn styled(&mut self, x: u16, y: u16, width: u16, s: &str, style: Style) -> u16 {
+    pub fn styled(&mut self, x: u16, y: u16, width: u16, s: &str, style: Style) -> u16 {
         let area = self.buf.area;
         if y >= area.bottom() || x >= area.right() {
             return 0;
@@ -77,11 +77,11 @@ impl Painter<'_> {
         cells(&s)
     }
 
-    fn right(&mut self, right: u16, y: u16, s: &str, color: Rgb) {
+    pub fn right(&mut self, right: u16, y: u16, s: &str, color: Rgb) {
         self.text(right.saturating_sub(cells(s)), y, cells(s), s, color);
     }
 
-    fn center(&mut self, r: Rect, y: u16, s: &str, color: Rgb) {
+    pub fn center(&mut self, r: Rect, y: u16, s: &str, color: Rgb) {
         let w = cells(s).min(r.width);
         self.text(r.x + (r.width - w) / 2, y, w, s, color);
     }
@@ -90,12 +90,12 @@ impl Painter<'_> {
         self.mouse.is_some_and(|m| r.contains(m.into()))
     }
 
-    fn click(&mut self, r: Rect, a: Action) {
+    pub fn click(&mut self, r: Rect, a: Action) {
         self.hits.push((r, a));
     }
 
     /// A rounded panel; returns the inside
-    fn island(&mut self, r: Rect, title: &str, bg: Rgb, line: Rgb) -> Rect {
+    pub fn island(&mut self, r: Rect, title: &str, bg: Rgb, line: Rgb) -> Rect {
         if r.width < 4 || r.height < 3 {
             return Rect::new(r.x, r.y, 0, 0);
         }
@@ -126,24 +126,36 @@ impl Painter<'_> {
     }
 
     /// A pill; returns the cells it takes
-    fn button(&mut self, x: u16, y: u16, label: &str, primary: bool, focused: bool, action: Action) -> u16 {
+    pub fn button(&mut self, x: u16, y: u16, label: &str, primary: bool, focused: bool, action: Action) -> u16 {
+        self.pill(x, y, label, self.th.accent, primary, focused, action)
+    }
+
+    /// A button in any color
+    #[allow(clippy::too_many_arguments)]
+    pub fn pill(&mut self, x: u16, y: u16, label: &str, color: Rgb, primary: bool, focused: bool, a: Action) -> u16 {
         let label = format!(" {label} ");
         let r = Rect::new(x, y, cells(&label), 1);
         let hot = focused || self.hover(r);
+        let soft = if color == self.th.accent { self.th.accent_soft } else { blend(self.th.overlay, color, 0.16) };
         let (fg, bg) = match (primary, hot) {
-            (true, false) => (self.th.accent_ink, self.th.accent),
-            (true, true) => (self.th.accent_ink, blend(self.th.accent, self.th.ink, 0.35)),
-            (false, false) => (self.th.accent, self.th.accent_soft),
-            (false, true) => (self.th.accent_ink, self.th.accent),
+            (true, false) | (false, true) => (self.th.accent_ink, color),
+            (true, true) => (self.th.accent_ink, blend(color, self.th.ink, 0.35)),
+            (false, false) => (color, soft),
         };
         let style = Style::new().fg(self.th.color(fg)).bg(self.th.color(bg)).add_modifier(Modifier::BOLD);
         let style = if self.th.mono() && (primary || hot) { style.add_modifier(Modifier::REVERSED) } else { style };
         self.styled(x, y, r.width, &label, style);
-        self.click(r, action);
+        self.click(r, a);
         r.width
     }
 
-    fn row_background(&mut self, r: Rect, selected: bool) {
+    pub fn rule(&mut self, r: Rect, y: u16) {
+        for x in r.x..r.right() {
+            self.text(x, y, 1, "─", self.th.hairline);
+        }
+    }
+
+    pub fn row_background(&mut self, r: Rect, selected: bool) {
         let bg = match (selected, self.hover(r)) {
             (true, _) => self.th.accent_soft,
             (false, true) => blend(self.th.panel, self.th.accent_soft, 0.5),
@@ -160,7 +172,7 @@ impl Painter<'_> {
             Phase::Live => self.th.success,
             Phase::Expiring => self.th.warn,
             Phase::Expired => self.th.danger,
-            Phase::Disabled => self.th.ink_faint,
+            Phase::Disabled | Phase::Revoked => self.th.ink_faint,
         }
     }
 
@@ -170,6 +182,7 @@ impl Painter<'_> {
             Phase::Expiring => self.lang.t("Expiring", "即将到期"),
             Phase::Expired => self.lang.t("Expired", "已过期"),
             Phase::Disabled => self.lang.t("Disabled", "已停用"),
+            Phase::Revoked => self.lang.t("Revoked", "已吊销"),
         }
     }
 
@@ -182,8 +195,14 @@ impl Painter<'_> {
         }
     }
 
+    /// The days left mean nothing once it is revoked
+    fn status(&self, phase: Phase, days: i64) -> String {
+        let name = self.phase_name(phase);
+        if phase == Phase::Revoked { name.to_string() } else { format!("{name} · {}", self.days(days)) }
+    }
+
     /// Label and value on one line
-    fn pair(&mut self, r: Rect, y: u16, label: &str, value: &str, color: Rgb) {
+    pub fn pair(&mut self, r: Rect, y: u16, label: &str, value: &str, color: Rgb) {
         if y < r.bottom() {
             self.text(r.x, y, 11, label, self.th.ink_faint);
             self.text(r.x + 12, y, r.width.saturating_sub(12), value, color);
@@ -218,8 +237,13 @@ fn veil(buf: &mut Buffer, area: Rect, to: Rgb, amount: f32) {
     }
 }
 
-fn ease_out(ms: f32, length: f32) -> f32 {
+pub fn ease_out(ms: f32, length: f32) -> f32 {
     1.0 - (1.0 - (ms / length).clamp(0.0, 1.0)).powi(3)
+}
+
+pub fn spinner(app: &App) -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    if app.reduced { "…" } else { FRAMES[(app.started.elapsed().as_millis() / 90) as usize % FRAMES.len()] }
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -244,38 +268,41 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     let content = shell(&mut p, area, app);
     match app.page {
+        Page::Tools => tools(&mut p, content, app),
+        _ if app.loaded.is_none() => no_data(&mut p, content, app),
         Page::Dashboard => dashboard(&mut p, content, app),
         Page::Certs => certs(&mut p, content, app),
         Page::Cas => authorities(&mut p, content, app),
-        Page::Tools => tools(&mut p, content),
-        Page::Activity => activity(&mut p, content),
+        Page::Activity => activity(&mut p, content, app),
     }
     let shown = ease_out(app.since(app.page_since), 260.0);
     if shown < 1.0 {
         veil(p.buf, content, p.th.sky, 1.0 - shown);
     }
 
-    if let Some(overlay) = &app.overlay {
+    let mut most = 0;
+    if app.overlay.is_some() {
         let shown = ease_out(app.since(app.overlay_since), 200.0);
         veil(p.buf, area, p.th.sky, 0.6 * shown);
         p.mouse = app.mouse;
-        p.click(area, Action::Close);
-        let lift = if shown < 0.7 { 1 } else { 0 };
-        match overlay {
-            Overlay::Palette { query, selected } => palette(&mut p, area, app, query, *selected, lift),
-            Overlay::Issue(form) => issue(&mut p, area, app, form, lift),
-            Overlay::Cert(i) => certificate(&mut p, area, app, *i, lift),
-            Overlay::Help => help(&mut p, area, lift),
-        }
+        // A click beside a form does not throw away what was typed
+        let outside = if matches!(app.overlay, Some(Overlay::Form(_))) { Action::Nothing } else { Action::Close };
+        p.click(area, outside);
+        most = dialogs::draw(&mut p, area, app, if shown < 0.7 { 1 } else { 0 });
     }
-    if let Some((message, _)) = &app.toast {
-        let text = format!("✓ {message}");
-        let w = cells(&text) + 4;
-        let r = Rect::new(area.right().saturating_sub(w + 2), area.bottom() - 5, w, 3);
-        let inner = p.island(r, "", p.th.overlay, p.th.success);
-        p.text(inner.x, inner.y, inner.width, &text, p.th.success);
+    if let Some((message, good, _)) = &app.toast {
+        let (mark, color) = if *good { ("✓", p.th.success) } else { ("✗", p.th.danger) };
+        let text = format!("{mark} {}", message.lines().next().unwrap_or_default());
+        let w = (cells(&text) + 4).min(area.width - 4);
+        // Over the header, where it hides nothing that is needed
+        let r = Rect::new(area.x + (area.width - w) / 2, area.y, w, 3);
+        let inner = p.island(r, "", p.th.overlay, color);
+        p.text(inner.x, inner.y, inner.width, &text, color);
     }
     app.hits = p.hits;
+    if let Some(Overlay::Show { scroll, .. }) = &mut app.overlay {
+        *scroll = (*scroll).min(most);
+    }
 }
 
 fn splash(p: &mut Painter, area: Rect, app: &App) {
@@ -296,6 +323,10 @@ fn splash(p: &mut Painter, area: Rect, app: &App) {
     if ms > 2050.0 {
         veil(p.buf, area, th.sky, leaving);
     }
+}
+
+fn host(app: &App) -> String {
+    app.server().split("://").last().unwrap_or_default().to_string()
 }
 
 /// Navigation, header and key hints; returns the area of the page
@@ -344,23 +375,39 @@ fn shell(p: &mut Painter, area: Rect, app: &App) -> Rect {
         }
         if wide && nav.height > 18 {
             let y = nav.bottom() - 3;
-            p.text(nav.x + 1, y, nav.width, "alice", th.ink);
-            p.text(nav.x + 1, y + 1, nav.width, p.lang.t("Admin", "管理员"), th.accent);
-            p.text(nav.x + 1, y + 2, nav.width, "vault.example.com", th.ink_faint);
+            if let Some(user) = &app.data.user {
+                p.text(nav.x + 1, y, nav.width - 1, &user.username, th.ink);
+                p.text(nav.x + 1, y + 1, nav.width - 1, app.ctx.role(user.role), th.accent);
+            }
+            p.text(nav.x + 1, y + 2, nav.width - 1, &host(app), th.ink_faint);
+            p.click(Rect::new(nav.x, y, nav.width, 3), Action::Servers);
         }
         Rect::new(body.x + side + 1, body.y, body.width - side - 1, body.height)
     };
 
     let head = p.island(Rect::new(main.x, main.y, main.width, 3), "", th.panel, th.hairline);
-    p.bold(head.x, head.y, head.width, app.page.title(p.lang), th.ink);
-    let issue = p.lang.t("+ Issue", "+ 签发证书");
-    let mut x = head.right() - cells(issue) - 2;
-    p.button(x, head.y, issue, true, false, Action::Issue);
-    for (label, action) in [
+    let used = p.bold(head.x, head.y, head.width, app.page.title(p.lang), th.ink);
+    if app.pending > 0 {
+        p.text(head.x + used + 1, head.y, 1, spinner(app), th.accent);
+    }
+    let create = app.page == Page::Cas && app.data.user.as_ref().is_some_and(|u| u.role > 1);
+    let (label, action) = if create {
+        (p.lang.t("+ Create a CA", "+ 创建 CA"), Action::CreateCa)
+    } else {
+        (p.lang.t("+ Issue", "+ 签发证书"), Action::Issue)
+    };
+    let mut x = head.right() - cells(label) - 2;
+    p.button(x, head.y, label, true, false, action);
+    let mut more = vec![
         (p.lang.t("中文", "EN"), Action::Lang),
         (if th.mode == crate::theme::Mode::Dark { "☾" } else { "☀" }, Action::Theme),
+        ("↻", Action::Refresh),
         (p.lang.t("⌕ Ctrl+P", "⌕ Ctrl+P"), Action::Palette),
-    ] {
+    ];
+    if create {
+        more.insert(0, (p.lang.t("↥ Import", "↥ 导入"), Action::ImportCa));
+    }
+    for (label, action) in more {
         x = x.saturating_sub(cells(label) + 3);
         if x > head.x + 16 {
             p.button(x, head.y, label, false, false, action);
@@ -374,11 +421,13 @@ fn shell(p: &mut Painter, area: Rect, app: &App) -> Rect {
             ("Enter", p.lang.t("open", "打开")),
             ("/", p.lang.t("search", "搜索")),
             ("n", p.lang.t("issue", "签发")),
+            ("Ctrl+P", p.lang.t("commands", "命令")),
             ("?", p.lang.t("help", "帮助")),
             ("q", p.lang.t("quit", "退出")),
         ],
         _ => &[
             ("↑↓", p.lang.t("select", "选择")),
+            ("Enter", p.lang.t("open", "打开")),
             ("Tab", p.lang.t("next page", "下一页")),
             ("Ctrl+P", p.lang.t("commands", "命令")),
             ("?", p.lang.t("help", "帮助")),
@@ -394,23 +443,64 @@ fn shell(p: &mut Painter, area: Rect, app: &App) -> Rect {
         x += p.bold(x, area.bottom() - 1, 10, key, th.accent) + 1;
         x += p.text(x, area.bottom() - 1, 20, what, th.ink_faint) + 3;
     }
-    let demo = p.lang.t("fictional demo data", "虚构演示数据");
-    if x + cells(demo) + 2 < area.right() {
-        p.right(area.right() - 2, area.bottom() - 1, demo, th.ink_faint);
+    let about = match app.data.version.as_str() {
+        "" => format!("cvcli {}", env!("CARGO_PKG_VERSION")),
+        version => format!("CertVault {version} · cvcli {}", env!("CARGO_PKG_VERSION")),
+    };
+    if x + cells(&about) + 2 < area.right() {
+        p.right(area.right() - 2, area.bottom() - 1, &about, th.ink_faint);
     }
     Rect::new(main.x, main.y + 3, main.width, main.height - 3)
 }
 
+/// While loading, or when that failed
+fn no_data(p: &mut Painter, r: Rect, app: &App) {
+    let th = p.th;
+    let inner = p.island(r, "", th.panel, th.hairline);
+    let middle = inner.y + inner.height / 2;
+    let Some(problem) = &app.problem else {
+        let host = host(app);
+        let text = tr!("Loading {host}", "正在加载 {host}");
+        p.center(inner, middle, &format!("{} {text}", spinner(app)), th.accent);
+        return;
+    };
+    let mut lines = dialogs::wrap(&problem.message, inner.width.saturating_sub(4));
+    lines.truncate(6);
+    let mut y = middle.saturating_sub(lines.len() as u16 / 2 + 2).max(inner.y);
+    for line in lines {
+        p.center(inner, y, &line, th.danger);
+        y += 1;
+    }
+    if let Some(hint) = &problem.hint {
+        p.center(inner, y, &hint.replace('`', ""), th.ink_muted);
+    }
+    let buttons = [
+        (p.lang.t("Try again", "重试"), Action::Refresh),
+        (p.lang.t("Sign in", "登录"), Action::SignIn),
+        (p.lang.t("Switch server", "切换服务器"), Action::Servers),
+    ];
+    let total: u16 = buttons.iter().map(|b| cells(b.0) + 3).sum();
+    let mut x = inner.x + inner.width.saturating_sub(total) / 2;
+    for (i, (label, action)) in buttons.into_iter().enumerate() {
+        x += p.button(x, y + 2, label, i == 0, false, action) + 1;
+    }
+}
+
 fn dashboard(p: &mut Painter, r: Rect, app: &App) {
     let th = p.th;
+    let (all_cas, all_certs) = (&app.data.cas, &app.data.certs);
     let mut r = r;
     if r.height >= 20 {
-        let healthy = app.count(Phase::Live) * 100 / app.certs.len().max(1);
+        let active = all_certs.len() - app.count(Phase::Revoked);
+        let healthy = match active {
+            0 => "—".to_string(),
+            n => format!("{}%", app.count(Phase::Live) * 100 / n),
+        };
         let tiles = [
-            (app.cas.len().to_string(), p.lang.t("Authorities", "CA 证书"), th.accent),
-            (app.certs.len().to_string(), p.lang.t("Certificates", "SSL 证书"), th.accent),
+            (all_cas.len().to_string(), p.lang.t("Authorities", "CA 证书"), th.accent),
+            (all_certs.len().to_string(), p.lang.t("Certificates", "SSL 证书"), th.accent),
             (app.count(Phase::Expiring).to_string(), p.lang.t("Expiring soon", "即将到期"), th.warn),
-            (format!("{healthy}%"), p.lang.t("Healthy", "健康"), th.success),
+            (healthy, p.lang.t("Healthy", "健康"), th.success),
         ];
         let w = r.width / 4;
         for (i, (value, label, color)) in tiles.iter().enumerate() {
@@ -440,32 +530,33 @@ fn dashboard(p: &mut Painter, r: Rect, app: &App) {
         p.text(inner.x, inner.y, inner.width / 3, heads[0], th.ink_faint);
         p.center(inner, inner.y, heads[1], th.ink_faint);
         p.right(inner.right(), inner.y, heads[2], th.ink_faint);
-        let stars = sky::layout(map, &app.cas, &app.certs);
+        let stars = sky::layout(map, all_cas, all_certs);
         let pulse = if app.reduced { 0.0 } else { app.started.elapsed().as_secs_f32() };
         sky::draw(p.buf, map, &th, &stars, app.focus, app.since(app.page_since), pulse);
         for s in &stars {
             p.click(Rect::new(s.x.saturating_sub(1), s.y, 3, 1), Action::Focus(s.body));
         }
+        if stars.is_empty() {
+            let text = p.lang.t("No CA or certificate yet", "还没有 CA 和证书");
+            p.center(map, map.y + map.height / 2, text, th.ink_muted);
+        }
         let y = inner.bottom() - 1;
-        match app.focus {
-            Some(body) => {
-                let (name, kind, phase, days) = match body {
-                    Body::Ca(i) => {
-                        let c = &app.cas[i];
-                        (&c.name, "CA", c.phase(), c.days)
-                    }
-                    Body::Cert(i) => {
-                        let c = &app.certs[i];
-                        (&c.name, "SSL", c.phase(), c.days)
-                    }
-                };
+        let focused = app.focus.and_then(|body| match body {
+            Body::Ca(i) => all_cas.get(i).map(|c| (&c.name, "CA", c.phase(), c.days)),
+            Body::Cert(i) => all_certs.get(i).map(|c| (&c.name, "SSL", c.phase(), c.days)),
+        });
+        match focused {
+            Some((name, kind, phase, days)) => {
                 let used = p.bold(inner.x, y, inner.width / 2, name, th.ink);
-                let rest = format!("  {kind} · {} · {}", p.phase_name(phase), p.days(days));
+                let rest = format!("  {kind} · {}", p.status(phase, days));
                 p.text(inner.x + used, y, inner.width - used, &rest, p.phase_color(phase));
             }
             None => {
                 let mut x = inner.x;
-                for phase in [Phase::Live, Phase::Expiring, Phase::Expired] {
+                for phase in [Phase::Live, Phase::Expiring, Phase::Expired, Phase::Revoked] {
+                    if phase == Phase::Revoked && app.count(phase) == 0 {
+                        continue;
+                    }
                     let dot = if phase == Phase::Live { th.star_live } else { p.phase_color(phase) };
                     x += p.text(x, y, 2, "● ", dot);
                     let label = format!("{} {}", app.count(phase), p.phase_name(phase));
@@ -486,8 +577,9 @@ fn runway(p: &mut Painter, r: Rect, app: &App) {
     if inner.height < 5 {
         return;
     }
-    let mut due: Vec<usize> = (0..app.certs.len()).filter(|&i| app.certs[i].days <= 90).collect();
-    due.sort_by_key(|&i| app.certs[i].days);
+    let certs = &app.data.certs;
+    let mut due: Vec<usize> = (0..certs.len()).filter(|&i| certs[i].days <= 90 && !certs[i].revoked).collect();
+    due.sort_by_key(|&i| certs[i].days);
     let w = inner.width;
     for x in 0..w {
         let warm = 1.0 - (x as f32 / (w as f32 / 3.0)).min(1.0);
@@ -496,10 +588,10 @@ fn runway(p: &mut Painter, r: Rect, app: &App) {
     }
     let grown = ease_out(app.since(app.page_since), 700.0) * 90.0;
     for &i in &due {
-        let d = app.certs[i].days.max(0) as f32;
+        let d = certs[i].days.max(0) as f32;
         if d <= grown {
             let x = inner.x + (d / 90.0 * (w - 1) as f32) as u16;
-            let c = if d <= 30.0 { th.warn } else { th.accent };
+            let c = if d < 30.0 { th.warn } else { th.accent };
             p.text(x, inner.y + 1, 1, "┃", c);
         }
     }
@@ -510,9 +602,13 @@ fn runway(p: &mut Painter, r: Rect, app: &App) {
 
     // Two lines per certificate when there is room
     let list = Rect::new(inner.x, inner.y + 4, w, inner.height.saturating_sub(4));
+    if due.is_empty() {
+        let text = p.lang.t("Nothing expires in 90 days", "90 天内没有证书到期");
+        p.center(list, list.y + list.height / 3, text, th.ink_muted);
+    }
     let step = if list.height as usize >= due.len() * 2 { 2 } else { 1 };
     for (n, &i) in due.iter().take((list.height / step) as usize).enumerate() {
-        let c = &app.certs[i];
+        let c = &certs[i];
         let y = list.y + n as u16 * step;
         let row = Rect::new(list.x - 1, y, w + 2, 1);
         p.row_background(row, false);
@@ -530,7 +626,7 @@ fn runway(p: &mut Painter, r: Rect, app: &App) {
 fn certs(p: &mut Painter, r: Rect, app: &App) {
     let th = p.th;
     let split = r.width >= 100;
-    let list = if split { Rect { width: r.width * 62 / 100, ..r } } else { r };
+    let list = if split { Rect { width: r.width * 60 / 100, ..r } } else { r };
     let visible = app.visible_certs();
     let title = format!("{} · {}", p.lang.t("Certificates", "SSL 证书"), visible.len());
     let inner = p.island(list, &title, th.panel, th.hairline);
@@ -542,7 +638,7 @@ fn certs(p: &mut Painter, r: Rect, app: &App) {
     p.fill(bar, if app.searching { th.accent_soft } else { th.well });
     p.text(bar.x + 1, bar.y, 1, "⌕", if app.searching { th.accent } else { th.ink_faint });
     if app.search.is_empty() && !app.searching {
-        let hint = p.lang.t("Search name, comment, CA or UUID", "搜索名称、备注、CA 或 UUID");
+        let hint = p.lang.t("Search name, CA, owner or UUID", "搜索名称、CA、所有者或 UUID");
         p.text(bar.x + 3, bar.y, bar.width - 4, hint, th.ink_faint);
     } else {
         let used = p.text(bar.x + 3, bar.y, bar.width - 5, &app.search, th.ink);
@@ -562,26 +658,31 @@ fn certs(p: &mut Painter, r: Rect, app: &App) {
     let head = inner.y + 2;
     let x_ca = inner.x + 2 + name_width;
     let x_algorithm = x_ca + ca_width;
-    p.text(inner.x + 2, head, name_width, p.lang.t("NAME", "名称"), th.ink_faint);
-    if show_ca {
-        p.text(x_ca, head, ca_width, p.lang.t("ISSUER", "签发 CA"), th.ink_faint);
-    }
-    if show_algorithm {
-        p.text(x_algorithm, head, algorithm_width, p.lang.t("KEY", "密钥"), th.ink_faint);
-    }
-    p.right(inner.right(), head, p.lang.t("EXPIRES", "有效期"), th.ink_faint);
-
     let rows = Rect::new(inner.x, head + 1, w, inner.bottom().saturating_sub(head + 1));
     if visible.is_empty() {
-        p.center(rows, rows.y + rows.height / 2, p.lang.t("Nothing matches", "没有匹配的证书"), th.ink_muted);
-        return;
+        let text = if app.data.certs.is_empty() {
+            p.lang.t("No certificates yet. Press n to issue one", "还没有证书，按 n 签发一张")
+        } else {
+            p.lang.t("Nothing matches", "没有匹配的证书")
+        };
+        p.center(rows, rows.y + rows.height / 2, text, th.ink_muted);
+    } else {
+        p.text(inner.x + 2, head, name_width, p.lang.t("NAME", "名称"), th.ink_faint);
+        if show_ca {
+            p.text(x_ca, head, ca_width, p.lang.t("ISSUER", "签发 CA"), th.ink_faint);
+        }
+        if show_algorithm {
+            p.text(x_algorithm, head, algorithm_width, p.lang.t("KEY", "密钥"), th.ink_faint);
+        }
+        p.right(inner.right(), head, p.lang.t("EXPIRES", "有效期"), th.ink_faint);
     }
+
     let selected = visible.iter().position(|&i| i == app.cert).unwrap_or(0);
     let step = if rows.height as usize >= visible.len() * 2 { 2 } else { 1 };
     let page = (rows.height / step).max(1) as usize;
     let first = selected.saturating_sub(page / 2).min(visible.len().saturating_sub(page));
     for (n, &i) in visible.iter().skip(first).take(page).enumerate() {
-        let c = &app.certs[i];
+        let c = &app.data.certs[i];
         let y = rows.y + n as u16 * step;
         let row = Rect::new(rows.x - 1, y, w + 2, 1);
         let active = i == app.cert;
@@ -593,71 +694,116 @@ fn certs(p: &mut Painter, r: Rect, app: &App) {
         if active {
             p.bold(rows.x + 2, y, name_width - 1, &c.name, th.ink);
         } else {
-            p.text(rows.x + 2, y, name_width - 1, &c.name, th.ink);
+            p.text(rows.x + 2, y, name_width - 1, &c.name, if c.revoked { th.ink_faint } else { th.ink });
         }
         if show_ca {
-            p.text(x_ca, y, ca_width - 2, &app.cas[c.ca].name, th.ink_muted);
+            p.text(x_ca, y, ca_width - 2, ca_name(app, c.ca), th.ink_muted);
         }
         if show_algorithm {
             p.text(x_algorithm, y, algorithm_width - 1, &c.algorithm, th.ink_faint);
         }
-        let color = match c.phase() {
-            Phase::Live => th.ink_muted,
-            other => p.phase_color(other),
+        let (text, color) = match c.phase() {
+            Phase::Live => (p.days(c.days), th.ink_muted),
+            Phase::Revoked => (p.phase_name(Phase::Revoked).into(), th.ink_faint),
+            other => (p.days(c.days), p.phase_color(other)),
         };
-        p.right(rows.right(), y, &p.days(c.days), color);
+        p.right(rows.right(), y, &text, color);
         p.click(row, Action::PickCert(i));
     }
 
     if split {
         let side = Rect::new(list.right(), r.y, r.width - list.width, r.height);
         let inner = p.island(side, p.lang.t("Details", "详细信息"), th.panel, th.hairline);
-        cert_details(p, inner, app, app.cert);
+        if !visible.is_empty() {
+            cert_details(p, inner, app);
+        }
     }
 }
 
-fn cert_details(p: &mut Painter, r: Rect, app: &App, i: usize) {
+fn ca_name(app: &App, ca: Option<usize>) -> &str {
+    ca.and_then(|i| app.data.cas.get(i)).map_or("—", |c| &c.name)
+}
+
+/// The buttons for the selection at the bottom of an area; returns the rest
+fn verbs(p: &mut Painter, r: Rect, app: &App) -> Rect {
+    let labels: Vec<(Verb, String)> = app
+        .verbs()
+        .into_iter()
+        .map(|v| (v, format!("{} {} {}", v.icon(), v.label(p.lang, app.ca_available()), v.key())))
+        .collect();
+    let (mut rows, mut x) = (1, 0);
+    let mut places = Vec::new();
+    for (_, label) in &labels {
+        let w = cells(label) + 2;
+        if x > 0 && x + w > r.width {
+            rows += 1;
+            x = 0;
+        }
+        places.push((x, rows - 1));
+        x += w + 1;
+    }
+    // With a gap between the rows when there is room
+    let gap = if r.height > 20 { 2 } else { 1 };
+    let rows = (rows - 1) * gap + 1;
+    if labels.is_empty() || r.height < rows + 5 {
+        return r;
+    }
+    let top = r.bottom() - rows;
+    for ((verb, label), (x, row)) in labels.iter().zip(places) {
+        let color = if verb.dangerous() { p.th.danger } else { p.th.accent };
+        p.pill(r.x + x, top + row * gap, label, color, false, false, Action::Do(*verb));
+    }
+    Rect { height: r.height - rows - 1, ..r }
+}
+
+pub fn cert_details(p: &mut Painter, r: Rect, app: &App) {
     let th = p.th;
-    let c = &app.certs[i];
+    let Some(c) = app.data.certs.get(app.cert) else { return };
     if r.height < 4 {
         return;
     }
+    let r = verbs(p, r, app);
     p.bold(r.x, r.y, r.width, &c.name, th.ink);
-    p.text(r.x, r.y + 1, r.width, &c.comment, th.ink_muted);
     let color = p.phase_color(c.phase());
-    let status = format!("● {} · {}", p.phase_name(c.phase()), p.days(c.days));
-    p.text(r.x, r.y + 3, r.width, &status, color);
+    p.text(r.x, r.y + 2, r.width, &format!("● {}", p.status(c.phase(), c.days)), color);
     if r.height > 4 {
-        p.meter(r.x, r.y + 4, r.width, c.life(), color);
+        p.meter(r.x, r.y + 3, r.width, c.life(), color);
     }
-    let mut y = r.y + 6;
-    let validity = format!("{} {}", c.validity, p.lang.t("days", "天"));
+    let mut y = r.y + 5;
+    let validity = c.validity;
     for (label, value) in [
-        (p.lang.t("Issuer", "签发 CA"), app.cas[c.ca].name.clone()),
+        (p.lang.t("Issuer", "签发 CA"), ca_name(app, c.ca).to_string()),
         (p.lang.t("Key", "密钥"), c.algorithm.clone()),
-        (p.lang.t("Validity", "有效期"), validity),
+        (p.lang.t("Until", "到期"), format!("{}  ({})", c.until, tr!("{validity} days", "共 {validity} 天"))),
+        (p.lang.t("Owner", "所有者"), c.owner.clone()),
         ("UUID", c.uuid.clone()),
     ] {
         p.pair(r, y, label, &value, th.ink);
         y += 1;
     }
-    for (n, san) in c.sans.iter().enumerate() {
+    let loading = vec!["…".to_string()];
+    let names = app.names.get(&c.uuid).and_then(Option::as_ref).unwrap_or(&loading);
+    for (n, name) in names.iter().take(6).enumerate() {
         let label = if n == 0 { p.lang.t("Names", "备用名称") } else { "" };
-        p.pair(r, y, label, san, th.ink);
+        let more = if n == 5 && names.len() > 6 { format!("{name}  +{}", names.len() - 6) } else { name.clone() };
+        p.pair(r, y, label, &more, th.ink);
         y += 1;
     }
 
     // The chain from the root down, drawn like the constellation
-    let mut chain = vec![c.ca];
-    while let Some(parent) = app.cas[chain[chain.len() - 1]].parent {
-        chain.push(parent);
+    let mut chain: Vec<usize> = Vec::new();
+    let mut next = c.ca;
+    while let Some(i) = next.filter(|i| !chain.contains(i)) {
+        chain.push(i);
+        next = app.data.cas[i].parent;
     }
     y += 1;
-    if y + chain.len() as u16 * 2 + 1 < r.bottom() {
+    if !chain.is_empty() && y + chain.len() as u16 * 2 + 1 < r.bottom() {
         p.text(r.x, y, r.width, p.lang.t("CHAIN OF TRUST", "信任链"), th.ink_faint);
         y += 1;
-        for (n, &ca) in chain.iter().rev().enumerate() {
-            let glyph = if n == 0 {
+        for (n, &i) in chain.iter().rev().enumerate() {
+            let ca = &app.data.cas[i];
+            let glyph = if ca.root {
                 "◉"
             } else if n + 1 == chain.len() {
                 "◆"
@@ -665,7 +811,8 @@ fn cert_details(p: &mut Painter, r: Rect, app: &App, i: usize) {
                 "●"
             };
             p.text(r.x + 1, y, 1, glyph, th.star_live);
-            p.text(r.x + 4, y, r.width - 4, &app.cas[ca].name, th.ink_muted);
+            p.text(r.x + 4, y, r.width - 4, &ca.name, th.ink_muted);
+            p.click(Rect::new(r.x, y, r.width, 1), Action::OpenCa(i));
             p.text(r.x + 1, y + 1, 1, "│", th.star_link);
             y += 2;
         }
@@ -677,16 +824,20 @@ fn cert_details(p: &mut Painter, r: Rect, app: &App, i: usize) {
 fn authorities(p: &mut Painter, r: Rect, app: &App) {
     let th = p.th;
     let split = r.width >= 86;
-    let list = if split { Rect { width: r.width * 58 / 100, ..r } } else { r };
+    let list = if split { Rect { width: r.width * 54 / 100, ..r } } else { r };
     let inner = p.island(list, p.lang.t("Authorities", "CA 证书"), th.panel, th.hairline);
     let tree = app.ca_tree();
+    if tree.is_empty() {
+        let text = p.lang.t("No CA is available to your account", "你的账户没有可用的 CA");
+        p.center(inner, inner.y + inner.height / 2, text, th.ink_muted);
+    }
     let step = if inner.height as usize > tree.len() * 2 { 2 } else { 1 };
-    for (n, &(i, depth)) in tree.iter().enumerate() {
-        let c = &app.cas[i];
-        let y = inner.y + 1 + n as u16 * step;
-        if y >= inner.bottom() {
-            break;
-        }
+    let page = (inner.height.saturating_sub(1) / step).max(1) as usize;
+    let selected = tree.iter().position(|t| t.0 == app.ca).unwrap_or(0);
+    let first = selected.saturating_sub(page / 2).min(tree.len().saturating_sub(page));
+    for (n, &(i, depth)) in tree.iter().enumerate().skip(first).take(page) {
+        let c = &app.data.cas[i];
+        let y = inner.y + 1 + (n - first) as u16 * step;
         let row = Rect::new(inner.x - 1, y, inner.width + 2, 1);
         p.row_background(row, app.ca == i);
         let x = inner.x + depth as u16 * 4;
@@ -703,12 +854,17 @@ fn authorities(p: &mut Painter, r: Rect, app: &App) {
                 p.text(x, y - 1, 1, "│", th.star_link);
             }
         }
-        let glyph = ["◉", "●", "◆"][depth.min(2)];
+        let glyph = match (c.root, app.data.cas.iter().any(|k| k.parent == Some(i))) {
+            (true, _) => "◉",
+            (_, true) => "●",
+            _ => "◆",
+        };
         let color = if c.phase() == Phase::Live { th.star_live } else { p.phase_color(c.phase()) };
         p.text(x, y, 1, glyph, color);
-        let days = if c.available { p.days(c.days) } else { p.phase_name(Phase::Disabled).into() };
+        let quiet = matches!(c.phase(), Phase::Disabled | Phase::Revoked);
+        let days = if quiet { p.phase_name(c.phase()).into() } else { p.days(c.days) };
         let space = inner.right().saturating_sub(x + 3 + cells(&days));
-        p.text(x + 2, y, space, &c.name, if c.available { th.ink } else { th.ink_faint });
+        p.text(x + 2, y, space, &c.name, if quiet { th.ink_faint } else { th.ink });
         let color = if c.phase() == Phase::Live { th.ink_muted } else { p.phase_color(c.phase()) };
         p.right(inner.right(), y, &days, color);
         p.click(row, Action::PickCa(i));
@@ -716,49 +872,54 @@ fn authorities(p: &mut Painter, r: Rect, app: &App) {
     if split {
         let side = Rect::new(list.right(), r.y, r.width - list.width, r.height);
         let inner = p.island(side, p.lang.t("Details", "详细信息"), th.panel, th.hairline);
-        let c = &app.cas[app.ca];
-        p.bold(inner.x, inner.y, inner.width, &c.name, th.ink);
-        let color = p.phase_color(c.phase());
-        let status = format!("● {} · {}", p.phase_name(c.phase()), p.days(c.days));
-        p.text(inner.x, inner.y + 2, inner.width, &status, color);
-        p.meter(inner.x, inner.y + 3, inner.width, c.days as f32 / c.validity as f32, color);
-        let parent =
-            c.parent.map_or(p.lang.t("Self-signed root", "自签名根 CA").into(), |i| app.cas[i].name.clone());
-        let signed = app.certs.iter().filter(|k| k.ca == app.ca).count().to_string();
-        for (n, (label, value)) in [
-            (p.lang.t("Issuer", "签发者"), parent),
-            (p.lang.t("Key", "密钥"), c.algorithm.to_string()),
-            (p.lang.t("Signed", "已签发"), signed),
-            ("UUID", c.uuid.clone()),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            p.pair(inner, inner.y + 5 + n as u16, label, &value, th.ink);
-        }
+        ca_details(p, inner, app);
     }
 }
 
-fn tools(p: &mut Painter, r: Rect) {
+pub fn ca_details(p: &mut Painter, r: Rect, app: &App) {
     let th = p.th;
+    let Some(c) = app.data.cas.get(app.ca) else { return };
+    if r.height < 5 {
+        return;
+    }
+    let r = verbs(p, r, app);
+    p.bold(r.x, r.y, r.width, &c.name, th.ink);
+    let color = p.phase_color(c.phase());
+    p.text(r.x, r.y + 2, r.width, &format!("● {}", p.status(c.phase(), c.days)), color);
+    p.meter(r.x, r.y + 3, r.width, c.life(), color);
+    let parent = match (c.root, c.parent) {
+        (true, _) => p.lang.t("Self-signed root", "自签名根 CA").to_string(),
+        (_, parent) => ca_name(app, parent).to_string(),
+    };
+    let signed = app.data.certs.iter().filter(|k| k.ca == Some(app.ca)).count().to_string();
+    let yes = |b: bool| if b { p.lang.t("yes", "是") } else { p.lang.t("no", "否") };
+    let rows = [
+        (p.lang.t("Issuer", "签发者"), parent),
+        (p.lang.t("Key", "密钥"), c.algorithm.clone()),
+        (p.lang.t("Until", "到期"), c.until.clone()),
+        (p.lang.t("Owner", "所有者"), c.owner.clone()),
+        (p.lang.t("Sub-CAs", "可签子 CA"), yes(c.allow_sub).to_string()),
+        (p.lang.t("Signed", "已签发"), signed),
+        ("UUID", c.uuid.clone()),
+    ];
+    for (n, (label, value)) in rows.into_iter().enumerate() {
+        p.pair(r, r.y + 5 + n as u16, label, &value, th.ink);
+    }
+}
+
+fn tools(p: &mut Painter, r: Rect, app: &App) {
+    let th = p.th;
+    let names = crate::app::tools(p.lang);
     let cards = [
-        (
-            "⌕",
-            p.lang.t("Inspect", "解析证书"),
-            p.lang.t("Read a certificate, CSR or PFX", "查看证书、CSR 或 PFX 的内容"),
-        ),
-        ("⛓", p.lang.t("Check a chain", "检查证书链"), p.lang.t("Order and verify a chain", "排序并验证证书链")),
-        (
-            "⚿",
-            p.lang.t("Check a private key", "检查私钥"),
-            p.lang.t("Does it match the certificate?", "是否与证书匹配"),
-        ),
-        ("⇄", p.lang.t("Convert", "格式转换"), "PEM · DER · PFX"),
+        ("⌕", p.lang.t("Read a certificate, key, PFX or P7B", "查看证书、私钥、PFX 或 P7B 的内容")),
+        ("⛓", p.lang.t("Order and verify a chain", "排序并验证证书链")),
+        ("⚿", p.lang.t("Does it match the certificate?", "是否与证书匹配")),
+        ("⇄", "PEM · DER · PFX · P7B · Nginx · Apache · HAProxy · Tomcat · Apple"),
     ];
     let columns = if r.width >= 76 { 2 } else { 1 };
     let w = r.width / columns;
     let h = 5.min(r.height / (4 / columns)).max(4);
-    for (i, (icon, name, about)) in cards.into_iter().enumerate() {
+    for (i, (icon, about)) in cards.into_iter().enumerate() {
         let column = i as u16 % columns;
         let x = r.x + column * w;
         let width = if column + 1 == columns { r.right() - x } else { w };
@@ -766,227 +927,57 @@ fn tools(p: &mut Painter, r: Rect) {
         if card.bottom() > r.bottom() {
             break;
         }
-        let line = if p.hover(card) { th.accent } else { th.hairline };
+        let active = app.tool == i;
+        let line = if p.hover(card) || active { th.accent } else { th.hairline };
         let inner = p.island(card, "", th.panel, line);
         p.text(inner.x, inner.y, 2, icon, th.accent);
-        p.bold(inner.x + 3, inner.y, inner.width - 3, name, th.ink);
+        p.bold(inner.x + 3, inner.y, inner.width - 3, names[i], if active { th.accent } else { th.ink });
         p.text(inner.x + 3, inner.y + 1, inner.width - 3, about, th.ink_muted);
+        p.click(card, Action::Tool(i));
+    }
+    let y = r.y + h * (4 / columns) + 1;
+    if y < r.bottom() {
+        let text = p.lang.t("Files are read on this computer only", "文件只在本机读取，不会上传到服务器");
+        p.text(r.x + 2, y, r.width - 2, text, th.ink_faint);
     }
 }
 
-fn activity(p: &mut Painter, r: Rect) {
+fn activity(p: &mut Painter, r: Rect, app: &App) {
     let th = p.th;
     let inner = p.island(r, p.lang.t("Your recent operations", "你最近的操作"), th.panel, th.hairline);
-    for (n, (en, zh, target, minutes, client)) in demo::ACTIVITY.iter().enumerate() {
-        let y = inner.y + 1 + n as u16 * 2;
-        if y >= inner.bottom() {
-            break;
-        }
-        let when = match (p.lang, minutes) {
-            (Lang::En, m) if *m < 60 => format!("{m} min ago"),
-            (Lang::En, m) if *m < 1440 => format!("{} h ago", m / 60),
-            (Lang::En, m) => format!("{} d ago", m / 1440),
-            (Lang::Zh, m) if *m < 60 => format!("{m} 分钟前"),
-            (Lang::Zh, m) if *m < 1440 => format!("{} 小时前", m / 60),
-            (Lang::Zh, m) => format!("{} 天前", m / 1440),
+    let entries = &app.data.activity;
+    if entries.is_empty() {
+        p.center(inner, inner.y + inner.height / 2, p.lang.t("Nothing yet", "还没有操作记录"), th.ink_muted);
+    }
+    let page = (inner.height.saturating_sub(1) / 2).max(1) as usize;
+    let first = app.entry.saturating_sub(page / 2).min(entries.len().saturating_sub(page));
+    let now = time::OffsetDateTime::now_utc();
+    let wide = inner.width > 84;
+    for (n, e) in entries.iter().enumerate().skip(first).take(page) {
+        let y = inner.y + 1 + (n - first) as u16 * 2;
+        let minutes = (now - e.time).whole_minutes().max(0);
+        let (hours, days) = (minutes / 60, minutes / 1440);
+        let when = match minutes {
+            0 => tr!("just now", "刚刚"),
+            1..60 => tr!("{minutes} min ago", "{minutes} 分钟前"),
+            60..1440 => tr!("{hours} h ago", "{hours} 小时前"),
+            _ if days < 30 => tr!("{days} d ago", "{days} 天前"),
+            _ => crate::cli::date(e.time),
         };
-        p.text(inner.x, y, 1, "●", th.accent);
-        if y + 1 < inner.bottom() && n + 1 < demo::ACTIVITY.len() {
+        p.row_background(Rect::new(inner.x - 1, y, inner.width + 2, 1), n == app.entry);
+        p.text(inner.x, y, 1, if e.success { "●" } else { "✗" }, if e.success { th.accent } else { th.danger });
+        if y + 1 < inner.bottom() && n + 1 < entries.len() {
             p.text(inner.x, y + 1, 1, "│", th.hairline);
         }
-        p.text(inner.x + 3, y, 21, p.lang.t(en, zh), th.ink);
-        p.text(inner.x + 25, y, inner.width.saturating_sub(42), target, th.ink_muted);
+        let name_width = if wide { 34 } else { inner.width.saturating_sub(16) / 2 };
+        p.text(inner.x + 3, y, name_width, crate::actions::name(&e.action), th.ink);
+        let target = e.target_name.as_deref().or(e.target_id.as_deref()).unwrap_or_default();
+        let x = inner.x + 4 + name_width;
+        let end = inner.right().saturating_sub(if wide { 24 } else { 14 });
+        p.text(x, y, end.saturating_sub(x), target, th.ink_muted);
         p.right(inner.right(), y, &when, th.ink_faint);
-        if inner.width > 70 {
-            p.right(inner.right() - 13, y, client, th.accent);
-        }
-    }
-}
-
-/// A dialog in the middle; `lift` starts it a row lower
-fn dialog(p: &mut Painter, area: Rect, w: u16, h: u16, title: &str, lift: u16) -> Rect {
-    let w = w.min(area.width - 2);
-    let h = h.min(area.height - 2);
-    let y = (area.y + (area.height - h) / 2 + lift).min(area.bottom() - h);
-    let r = Rect::new(area.x + (area.width - w) / 2, y, w, h);
-    // Wide characters cut in half by the edges: the left ones would shift the line, the right ones leave a hole
-    for y in r.y..r.bottom() {
-        if r.x > 0 && p.buf[(r.x - 1, y)].symbol().width() > 1 {
-            p.buf[(r.x - 1, y)].set_symbol(" ");
-        }
-        if r.right() < area.right() && p.buf[(r.right() - 1, y)].symbol().width() > 1 {
-            let bg = p.buf[(r.right() - 1, y)].bg;
-            p.buf[(r.right(), y)].set_symbol(" ").set_bg(bg);
-        }
-    }
-    let inner = p.island(r, title, p.th.overlay, p.th.accent);
-    p.click(r, Action::Nothing);
-    let close = Rect::new(r.right() - 5, r.y, 3, 1);
-    p.text(close.x, close.y, 3, " × ", p.th.ink_muted);
-    p.click(close, Action::Close);
-    inner
-}
-
-fn palette(p: &mut Painter, area: Rect, app: &App, query: &str, selected: usize, lift: u16) {
-    let th = p.th;
-    let commands = app.commands(query);
-    let r = dialog(p, area, 64, 17, p.lang.t("Commands", "命令面板"), lift);
-    let used = p.text(r.x + 2, r.y, r.width - 4, query, th.ink);
-    p.text(r.x, r.y, 1, "›", th.accent);
-    p.text(r.x + 2 + used, r.y, 1, "▏", th.accent);
-    if query.is_empty() {
-        let hint = p.lang.t("Type a command or certificate", "输入命令或证书名称");
-        p.text(r.x + 3, r.y, r.width - 3, hint, th.ink_faint);
-    }
-    for x in r.x..r.right() {
-        p.text(x, r.y + 1, 1, "─", th.hairline);
-    }
-    let rows = (r.height - 2) as usize;
-    let first = selected.saturating_sub(rows - 1);
-    if commands.is_empty() {
-        p.center(r, r.y + 5, p.lang.t("Nothing matches", "没有匹配的结果"), th.ink_muted);
-    }
-    for (n, (name, key, _)) in commands.iter().enumerate().skip(first).take(rows) {
-        let y = r.y + 2 + (n - first) as u16;
-        let row = Rect::new(r.x - 1, y, r.width + 2, 1);
-        p.row_background(row, n == selected);
-        p.text(r.x + 1, y, r.width - 8, name, if n == selected { th.accent } else { th.ink });
-        p.right(r.right(), y, key, th.ink_faint);
-        p.click(row, Action::Run(n));
-    }
-}
-
-fn issue(p: &mut Painter, area: Rect, app: &App, f: &IssueForm, lift: u16) {
-    let th = p.th;
-    let r = dialog(p, area, 76, 19, p.lang.t("Issue a certificate", "签发证书"), lift);
-    if let Some(sent) = f.sent {
-        return issuing(p, r, app, f, app.since(sent));
-    }
-    let gap = if r.height >= 16 { 2 } else { 1 };
-    let label_width = 14;
-    let x = r.x + label_width;
-    let w = r.width - label_width;
-    let issuers: Vec<String> = app.issuers().iter().map(|&i| app.cas[i].name.clone()).collect();
-    let days: Vec<String> = VALIDITY.iter().map(|d| format!("{d} {}", p.lang.t("days", "天"))).collect();
-    let algorithms: Vec<String> = ALGORITHMS.iter().map(|a| a.to_string()).collect();
-    let labels = [
-        p.lang.t("Name *", "名称 *"),
-        p.lang.t("Other names", "备用名称"),
-        p.lang.t("Issuer", "签发 CA"),
-        p.lang.t("Key", "密钥算法"),
-        p.lang.t("Validity", "有效期"),
-        p.lang.t("Comment", "备注"),
-    ];
-    for (n, label) in labels.into_iter().enumerate() {
-        let y = r.y + 1 + n as u16 * gap;
-        let focused = f.focus == n;
-        p.text(r.x, y, label_width - 1, label, if focused { th.accent } else { th.ink_muted });
-        let choices = match n {
-            F_CA => Some((&issuers, f.ca)),
-            F_ALGORITHM => Some((&algorithms, f.algorithm)),
-            F_VALIDITY => Some((&days, f.validity)),
-            _ => None,
-        };
-        let Some((options, chosen)) = choices else {
-            let (value, hint) = match n {
-                F_NAME => (&f.name, "app.example.com"),
-                F_SAN => (&f.san, "www.example.com, 10.0.0.1"),
-                _ => (&f.comment, p.lang.t("What is it for?", "这张证书的用途是？")),
-            };
-            let field = Rect::new(x, y, w, 1);
-            p.fill(field, if focused { th.accent_soft } else { th.well });
-            if f.error && n == F_NAME {
-                p.text(x + 1, y, w - 2, p.lang.t("Enter a name first", "请先填写名称"), th.danger);
-            } else if value.is_empty() {
-                p.text(x + 2, y, w - 3, hint, th.ink_faint);
-            }
-            let used = p.text(x + 1, y, w - 3, value, th.ink);
-            if focused {
-                p.text(x + 1 + used, y, 1, "▏", th.accent);
-            }
-            p.click(field, Action::Field(n));
-            continue;
-        };
-        // All choices side by side when they fit, else the chosen one between arrows
-        let total: u16 = options.iter().map(|o| cells(o) + 3).sum();
-        if total <= w {
-            let mut at = x;
-            for (k, option) in options.iter().enumerate() {
-                at += p.button(at, y, option, k == chosen, false, Action::Choose(n, k)) + 1;
-            }
-            if focused {
-                p.text(x - 2, y, 1, "›", th.accent);
-            }
-        } else {
-            let len = options.len();
-            let mut at = x + p.button(x, y, "‹", false, false, Action::Choose(n, (chosen + len - 1) % len)) + 1;
-            at += p.button(at, y, &options[chosen], true, focused, Action::Field(n)) + 1;
-            p.button(at, y, "›", false, false, Action::Choose(n, (chosen + 1) % len));
-        }
-    }
-    let y = r.bottom() - 1;
-    let label = p.lang.t("Issue", "签发");
-    p.button(r.right() - cells(label) - 2, y, label, true, f.focus == F_SUBMIT, Action::Submit);
-    let hint = p.lang.t("Tab next · ←→ choose · Esc cancel", "Tab 下一项 · ←→ 选择 · Esc 取消");
-    p.text(r.x, y, r.width - 12, hint, th.ink_faint);
-}
-
-/// The new star joins its chain
-fn issuing(p: &mut Painter, r: Rect, app: &App, f: &IssueForm, ms: f32) {
-    let th = p.th;
-    let ca = &app.cas[app.issuers()[f.ca]];
-    let y = r.y + r.height / 2 - 2;
-    let (left, right) = (r.x + r.width / 5, r.right() - r.width / 5);
-    let done = f.done.is_some();
-    let reach = if done { 1.0 } else { ease_out(ms, 1300.0) };
-    let end = left + 2 + ((right - left - 4) as f32 * reach) as u16;
-    for x in left + 2..end {
-        let t = (x - left) as f32 / (right - left) as f32;
-        p.text(x, y, 1, "─", blend(th.star_link, if done { th.success } else { th.accent }, t));
-    }
-    p.text(left, y, 1, "◆", th.star_live);
-    p.text(right, y, 1, if done { "✦" } else { "·" }, if done { th.success } else { th.ink_faint });
-    let around = |x: u16| Rect::new(x.saturating_sub(14).max(r.x), y, 28.min(r.width / 2), 1);
-    p.center(around(left), y + 1, &ca.name, th.ink_muted);
-    p.center(around(right).intersection(r), y + 1, f.name.trim(), th.ink);
-    if done {
-        p.center(r, y - 3, p.lang.t("✓ Certificate issued", "✓ 证书已签发"), th.success);
-        let note = p.lang.t("The private key stays off the screen.", "私钥不会显示在屏幕上。");
-        p.center(r, y + 4, note, th.ink_muted);
-        let label = p.lang.t("Show certificate", "查看证书");
-        let x = r.x + (r.width - cells(label) - 2) / 2;
-        p.button(x, r.bottom() - 1, label, true, false, Action::Submit);
-    } else {
-        p.center(r, y - 3, p.lang.t("Signing…", "正在签名…"), th.accent);
-    }
-}
-
-fn certificate(p: &mut Painter, area: Rect, app: &App, i: usize, lift: u16) {
-    let r = dialog(p, area, 66, 26, p.lang.t("Certificate", "证书"), lift);
-    cert_details(p, r, app, i);
-}
-
-fn help(p: &mut Painter, area: Rect, lift: u16) {
-    let th = p.th;
-    let r = dialog(p, area, 56, 16, p.lang.t("Keyboard shortcuts", "键盘快捷键"), lift);
-    let keys = [
-        ("Ctrl+P", p.lang.t("Command palette", "命令面板")),
-        ("1 – 5", p.lang.t("Go to a page", "切换页面")),
-        ("Tab", p.lang.t("Next page or field", "下一页或下一项")),
-        ("↑ ↓", p.lang.t("Move the selection", "移动选择")),
-        ("Enter", p.lang.t("Open", "打开")),
-        ("/", p.lang.t("Search certificates", "搜索证书")),
-        ("n", p.lang.t("Issue a certificate", "签发证书")),
-        ("t", p.lang.t("Light or dark theme", "切换深色或浅色主题")),
-        ("l", p.lang.t("Switch to Chinese", "切换为英文")),
-        ("Esc", p.lang.t("Close or clear", "关闭或清除")),
-        ("q", p.lang.t("Quit", "退出")),
-    ];
-    for (n, (key, what)) in keys.into_iter().enumerate() {
-        let y = r.y + 1 + n as u16;
-        if y < r.bottom() {
-            p.bold(r.x + 1, y, 10, key, th.accent);
-            p.text(r.x + 14, y, r.width - 14, what, th.ink);
+        if wide {
+            p.right(inner.right() - 14, y, e.client.as_deref().unwrap_or(""), th.accent);
         }
     }
 }
@@ -994,6 +985,8 @@ fn help(p: &mut Painter, area: Rect, lift: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::tests::app;
+    use crate::data::Data;
     use crate::theme::{Depth, Mode};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1007,24 +1000,47 @@ mod tests {
     /// Every page and dialog in every size, language and theme: nothing may panic
     #[test]
     fn draws_at_any_size() {
-        let overlays =
-            [None, Some(Action::Palette), Some(Action::Issue), Some(Action::OpenCert(0)), Some(Action::Help)];
+        let mut overlays = vec![
+            Action::Nothing,
+            Action::Palette,
+            Action::Issue,
+            Action::CreateCa,
+            Action::ImportCa,
+            Action::OpenCert(0),
+            Action::OpenCa(1),
+            Action::SignIn,
+            Action::Help,
+        ];
+        overlays.extend((0..4).map(Action::Tool));
+        overlays.extend([Verb::Renew, Verb::Export, Verb::Revoke, Verb::Delete, Verb::Users].map(Action::Do));
         for (w, h) in [(10, 4), (46, 16), (71, 20), (80, 24), (104, 30), (140, 40), (240, 70)] {
             for lang in [Lang::En, Lang::Zh] {
                 for (mode, depth) in
                     [(Mode::Dark, Depth::TrueColor), (Mode::Light, Depth::Ansi256), (Mode::Dark, Depth::Mono)]
                 {
                     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-                    let mut app = App::new(lang, Theme::new(mode, depth), true);
+                    let theme = Theme::new(mode, depth);
+                    let mut app = app(lang, theme, true);
                     app.focus = Some(Body::Cert(0));
                     for page in Page::ALL {
-                        for overlay in overlays {
+                        for overlay in &overlays {
                             app.act(Action::Go(page));
-                            overlay.into_iter().for_each(|o| app.act(o));
+                            app.act(*overlay);
+                            terminal.draw(|f| draw(f, &mut app)).unwrap();
+                            app.act(Action::Browse(0));
                             terminal.draw(|f| draw(f, &mut app)).unwrap();
                         }
                     }
-                    let mut animated = App::new(lang, Theme::new(mode, depth), false);
+                    app.overlay = None;
+                    app.data = Data::default();
+                    for loaded in [app.loaded, None] {
+                        app.loaded = loaded;
+                        for page in Page::ALL {
+                            app.act(Action::Go(page));
+                            terminal.draw(|f| draw(f, &mut app)).unwrap();
+                        }
+                    }
+                    let mut animated = crate::app::tests::app(lang, theme, false);
                     terminal.draw(|f| draw(f, &mut animated)).unwrap();
                 }
             }

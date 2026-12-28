@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use crate::actions;
-use crate::api::{Ca, Cert, Client, Issued, Ticket};
+use crate::api::{Ca, Cert, Client, Issued, Profile, Ticket};
 use crate::app::Lang;
 use crate::bundle::{self, Key};
 use crate::ca::{self, CaCommand};
@@ -177,28 +177,28 @@ pub enum CertCommand {
 pub struct Issue {
     /// Common name, usually the host name
     #[arg(long)]
-    cn: String,
+    pub cn: String,
     /// Further host names, IP addresses, URIs or emails; the common name is included
     #[arg(long, value_delimiter = ',')]
-    san: Vec<String>,
+    pub san: Vec<String>,
     /// Name or UUID of the CA; not needed when there is only one
     #[arg(long, add = ArgValueCompleter::new(completion::cas))]
-    ca: Option<String>,
+    pub ca: Option<String>,
     /// Validity in days
     #[arg(long, default_value_t = 365, value_parser = clap::value_parser!(u32).range(1..=3650))]
-    days: u32,
+    pub days: u32,
     /// Bits of the key. The algorithm is that of the CA
     #[arg(long)]
-    key_size: Option<u32>,
+    pub key_size: Option<u32>,
     /// Name shown in CertVault; the common name by default
     #[arg(long)]
-    comment: Option<String>,
+    pub comment: Option<String>,
     /// Write the certificate, the chain and the private key to this directory
     #[arg(long, value_hint = ValueHint::DirPath)]
-    out: Option<PathBuf>,
+    pub out: Option<PathBuf>,
     /// Format of the files; those without a password
     #[arg(long, value_enum, default_value = "pem", requires = "out")]
-    format: Format,
+    pub format: Format,
 }
 
 #[derive(Args)]
@@ -265,6 +265,7 @@ pub enum Reason {
 }
 
 /// Options of every command
+#[derive(Clone)]
 pub struct Context {
     pub lang: Lang,
     pub json: bool,
@@ -286,13 +287,13 @@ struct Pending {
 /// How exported files look
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Target {
-    format: Format,
-    password_file: Option<PathBuf>,
-    legacy: bool,
+    pub format: Format,
+    pub password_file: Option<PathBuf>,
+    pub legacy: bool,
 }
 
 impl Target {
-    fn of(format: Format) -> Self {
+    pub fn of(format: Format) -> Self {
         Self { format, password_file: None, legacy: false }
     }
 }
@@ -362,8 +363,7 @@ impl Context {
     }
 
     pub fn date(&self, at: OffsetDateTime) -> String {
-        let at = at.to_offset(time::UtcOffset::current_local_offset().unwrap_or(at.offset()));
-        format!("{:04}-{:02}-{:02}", at.year(), at.month() as u8, at.day())
+        date(at)
     }
 
     pub fn left(&self, at: OffsetDateTime) -> String {
@@ -487,6 +487,17 @@ pub fn password_for_file(ctx: &Context, format: Format, has_key: bool, file: Opt
     Ok(Some(password))
 }
 
+/// In the time zone of this computer. It can only be found out while there is a single thread, so `main` asks first
+pub fn local(at: OffsetDateTime) -> OffsetDateTime {
+    static OFFSET: std::sync::OnceLock<time::UtcOffset> = std::sync::OnceLock::new();
+    at.to_offset(*OFFSET.get_or_init(|| time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC)))
+}
+
+pub fn date(at: OffsetDateTime) -> String {
+    let at = local(at);
+    format!("{:04}-{:02}-{:02}", at.year(), at.month() as u8, at.day())
+}
+
 pub fn days_left(at: OffsetDateTime) -> i64 {
     (at - OffsetDateTime::now_utc()).whole_seconds().div_euclid(86_400)
 }
@@ -567,11 +578,7 @@ fn sign_in(ctx: &Context, args: Login) -> Result<()> {
             );
         })?
     };
-    let client = Client::new(url.clone(), Some(credential.clone()), false);
-    let profile = client.profile()?;
-    let store = config::save_credential(&url, &credential)?;
-    let name = config.add(args.name.as_deref(), &url)?;
-    config.save()?;
+    let (name, profile, store) = keep(&mut config, args.name.as_deref(), &url, &credential)?;
     if store == Store::File && !ctx.json {
         let path = config::dir()?.join("credentials.toml");
         eprintln!(
@@ -601,6 +608,20 @@ fn sign_in(ctx: &Context, args: Login) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Tries new credentials and keeps them, with the server as the current one
+pub fn keep(
+    config: &mut Config,
+    name: Option<&str>,
+    url: &str,
+    credential: &Credential,
+) -> Result<(String, Profile, Store)> {
+    let profile = Client::new(url.to_string(), Some(credential.clone()), false).profile()?;
+    let store = config::save_credential(url, credential)?;
+    let name = config.add(name, url)?;
+    config.save()?;
+    Ok((name, profile, store))
 }
 
 fn status(ctx: &Context) -> Result<()> {
@@ -979,7 +1000,7 @@ pub fn issue_like(client: &Client, args: &Issue, subject: &x509::Subject, algori
 }
 
 /// Issues and, with `out`, writes the files: the private key is only sent this once without an approval
-fn request(client: &Client, args: &Issue, ca: &Ca) -> Result<(String, OffsetDateTime, Vec<PathBuf>)> {
+pub fn request(client: &Client, args: &Issue, ca: &Ca) -> Result<(String, OffsetDateTime, Vec<PathBuf>)> {
     if let Some(dir) = &args.out {
         // Before issuing, so the key is not lost to a directory that cannot be written
         std::fs::create_dir_all(dir).map_err(|e| Error::from(e).context(dir.display()))?;
@@ -1077,7 +1098,7 @@ fn has_key(dir: &Path, format: Format, public_key: &[u8]) -> bool {
 
 // ---- export ----
 
-fn write_files(
+pub fn write_files(
     client: &Client,
     uuid: &str,
     dir: &Path,
@@ -1121,7 +1142,7 @@ pub fn list_files(ctx: &Context, files: &[PathBuf]) {
     }
 }
 
-type Keys = Vec<(String, Vec<u8>)>;
+pub type Keys = Vec<(String, Vec<u8>)>;
 
 fn write_all(
     ctx: &Context,
@@ -1233,6 +1254,23 @@ fn ask(client: &Client, certs: &[(String, PathBuf)], target: &Target) -> Result<
 
 /// Without anyone when the token may, else approved in the web UI
 pub fn keys_for(ctx: &Context, client: &Client, certs: &[(String, PathBuf)]) -> Result<Keys> {
+    let show = |ticket: &Ticket, recipient: &Recipient| {
+        show_request(ctx, ticket, recipient);
+        if login::has_browser() && std::io::stderr().is_terminal() {
+            login::open_browser(&ticket.url);
+        }
+    };
+    fetch_keys(client, certs, &Target::of(Format::Pem), show, spinner(ctx))
+}
+
+/// `show` presents a request that needs an approval; `pause` waits before the next look at it, `false` takes it back
+pub fn fetch_keys(
+    client: &Client,
+    certs: &[(String, PathBuf)],
+    target: &Target,
+    show: impl FnOnce(&Ticket, &Recipient),
+    pause: impl FnMut(&Ticket) -> bool,
+) -> Result<Keys> {
     let mut first = None;
     if client.uses_token() {
         let keys: Result<Keys> = certs.iter().map(|(u, _)| Ok((u.clone(), client.privkey_unattended(u)?))).collect();
@@ -1243,13 +1281,10 @@ pub fn keys_for(ctx: &Context, client: &Client, certs: &[(String, PathBuf)]) -> 
             other => return other,
         }
     }
-    let (ticket, recipient) = ask(client, certs, &Target::of(Format::Pem))
-        .map_err(|e| first.filter(|_| e.kind == Kind::Denied).unwrap_or(e))?;
-    show_request(ctx, &ticket, &recipient);
-    if login::has_browser() && std::io::stderr().is_terminal() {
-        login::open_browser(&ticket.url);
-    }
-    await_keys(ctx, client, &recipient, &ticket)
+    let (ticket, recipient) =
+        ask(client, certs, target).map_err(|e| first.filter(|_| e.kind == Kind::Denied).unwrap_or(e))?;
+    show(&ticket, &recipient);
+    poll_keys(client, &recipient, &ticket, pause)
 }
 
 fn show_request(ctx: &Context, ticket: &Ticket, recipient: &Recipient) {
@@ -1267,26 +1302,46 @@ fn code_panel(label: &str, code: &str) {
     style::panel(&[vec![cell(Tone::Faint, label), cell(Tone::Plain, "  "), cell(Tone::Bold, code)]]);
 }
 
-fn await_keys(ctx: &Context, client: &Client, recipient: &Recipient, ticket: &Ticket) -> Result<Keys> {
+/// Two seconds of a spinner with the time that is left
+fn spinner(ctx: &Context) -> impl FnMut(&Ticket) -> bool {
     let live = std::io::stderr().is_terminal() && !ctx.json;
-    let mut status = ticket.status.clone();
+    let (still, text) = (ctx.still, ctx.t("Waiting for your approval", "等待你的批准"));
     let mut frame = 0;
-    while status == "PENDING" {
-        // The server is asked every two seconds, the spinner turns in between
+    move |ticket| {
         for _ in 0..20 {
             if live {
                 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
                 let left = (ticket.expires_at - OffsetDateTime::now_utc()).whole_seconds().max(0);
-                let mark = if ctx.still { "…" } else { SPINNER[frame % SPINNER.len()] };
+                let mark = if still { "…" } else { SPINNER[frame % SPINNER.len()] };
                 let time = style::err(Tone::Faint, &format!("{}:{:02}", left / 60, left % 60));
-                eprint!(
-                    "\r  {} {} {time} ",
-                    style::err(Tone::Accent, mark),
-                    ctx.t("Waiting for your approval", "等待你的批准")
-                );
+                eprint!("\r  {} {text} {time} ", style::err(Tone::Accent, mark));
                 frame += 1;
             }
             std::thread::sleep(Duration::from_millis(100));
+        }
+        if live {
+            eprint!("\r\x1b[K");
+        }
+        true
+    }
+}
+
+fn await_keys(ctx: &Context, client: &Client, recipient: &Recipient, ticket: &Ticket) -> Result<Keys> {
+    poll_keys(client, recipient, ticket, spinner(ctx))
+}
+
+fn poll_keys(
+    client: &Client,
+    recipient: &Recipient,
+    ticket: &Ticket,
+    mut pause: impl FnMut(&Ticket) -> bool,
+) -> Result<Keys> {
+    let mut status = ticket.status.clone();
+    while status == "PENDING" {
+        if !pause(ticket) {
+            client.cancel(&ticket.uuid)?;
+            status = "CANCELLED".into();
+            break;
         }
         match client.ticket(&ticket.uuid) {
             Ok(t) => status = t.status,
@@ -1294,9 +1349,6 @@ fn await_keys(ctx: &Context, client: &Client, recipient: &Recipient, ticket: &Ti
             Err(e) if e.kind == Kind::Network && ticket.expires_at > OffsetDateTime::now_utc() => {}
             Err(e) => return Err(e),
         }
-    }
-    if live {
-        eprint!("\r\x1b[K");
     }
     if status == "APPROVED" {
         let keys = client.collect(recipient, &ticket.uuid)?;
@@ -1374,7 +1426,7 @@ fn audit(ctx: &Context, limit: u32) -> Result<()> {
         ctx.t("CLIENT", "客户端"),
     ])];
     rows.extend(entries.iter().map(|e| {
-        let at = e.time.to_offset(time::UtcOffset::current_local_offset().unwrap_or(e.time.offset()));
+        let at = local(e.time);
         let (tone, mark) = if e.success { (Tone::Good, "✓") } else { (Tone::Bad, "✗") };
         vec![
             cell(Tone::Faint, format!("{} {:02}:{:02}", ctx.date(e.time), at.hour(), at.minute())),

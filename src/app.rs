@@ -1,16 +1,28 @@
-//! State of the interface and how it reacts to keys and the mouse.
+//! State of the interface and how it reacts to keys and the mouse. Everything slow runs in threads, which send back
+//! what is to be done with their result.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::layout::Rect;
 
-use crate::demo::{self, Ca, Cert, Phase};
+use crate::api::{Client, Profile};
+use crate::cli::Context;
+use crate::config::{self, Config};
+use crate::data::{self, Data, Phase};
+use crate::error::{Error, Kind, Result};
+use crate::forms::{self, Browser, Busy, Form, Input, Outcome, Progress, Task};
 use crate::sky::Body;
 use crate::theme::{Mode, Theme};
+use crate::tool::Section;
+use crate::{lang, login, x509};
 
 const SPLASH: Duration = Duration::from_millis(2300);
-const ISSUING: Duration = Duration::from_millis(1500);
+const REFRESH: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -60,19 +72,93 @@ impl Lang {
     }
 }
 
+/// What can be done with the selected certificate or CA
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verb {
+    Renew,
+    Export,
+    Comment,
+    Users,
+    Toggle,
+    Revoke,
+    Delete,
+}
+
+impl Verb {
+    pub fn key(self) -> char {
+        match self {
+            Verb::Renew => 'r',
+            Verb::Export => 'e',
+            Verb::Comment => 'c',
+            Verb::Users => 'u',
+            Verb::Toggle => 's',
+            Verb::Revoke => 'x',
+            Verb::Delete => 'd',
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Verb::Renew => "↻",
+            Verb::Export => "↓",
+            Verb::Comment => "✎",
+            Verb::Users => "◎",
+            Verb::Toggle => "◐",
+            Verb::Revoke => "⊘",
+            Verb::Delete => "✕",
+        }
+    }
+
+    /// `available`: of the CA it is for
+    pub fn label(self, lang: Lang, available: bool) -> &'static str {
+        match self {
+            Verb::Renew => lang.t("Renew", "续期"),
+            Verb::Export => lang.t("Export", "导出"),
+            Verb::Comment => lang.t("Rename", "修改备注"),
+            Verb::Users => lang.t("Users", "用户绑定"),
+            Verb::Toggle if available => lang.t("Disable", "停用"),
+            Verb::Toggle => lang.t("Enable", "启用"),
+            Verb::Revoke => lang.t("Revoke", "吊销"),
+            Verb::Delete => lang.t("Delete", "删除"),
+        }
+    }
+
+    pub fn dangerous(self) -> bool {
+        matches!(self, Verb::Revoke | Verb::Delete)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Go(Page),
     PickCert(usize),
     PickCa(usize),
     OpenCert(usize),
+    OpenCa(usize),
     Focus(Body),
+    Do(Verb),
     Issue,
+    CreateCa,
+    ImportCa,
+    Tool(usize),
+    Refresh,
+    Servers,
+    /// The one after the last server signs in to a new one
+    Server(usize),
+    SignIn,
+    SignOut,
+    User(usize),
     Palette,
     Run(usize),
     Search,
     Field(usize),
     Choose(usize, usize),
+    Browse(usize),
+    Entry(usize),
+    /// Takes the directory the browser shows
+    TakeDirectory,
+    OpenLink,
+    CopyLink,
     Submit,
     Theme,
     Lang,
@@ -83,88 +169,104 @@ pub enum Action {
     Quit,
 }
 
-pub const ALGORITHMS: [&str; 5] = ["EC P-256", "EC P-384", "Ed25519", "RSA 2048", "RSA 3072"];
-pub const VALIDITY: [i64; 4] = [30, 90, 180, 365];
-
-/// Fields of the issue dialog, in order
-pub const F_NAME: usize = 0;
-pub const F_SAN: usize = 1;
-pub const F_CA: usize = 2;
-pub const F_ALGORITHM: usize = 3;
-pub const F_VALIDITY: usize = 4;
-pub const F_COMMENT: usize = 5;
-pub const F_SUBMIT: usize = 6;
-
-#[derive(Clone, Debug, Default)]
-pub struct IssueForm {
-    pub focus: usize,
+pub struct Users {
+    pub ca: String,
     pub name: String,
-    pub san: String,
-    pub comment: String,
-    /// Position in `issuers()`
-    pub ca: usize,
-    pub algorithm: usize,
-    pub validity: usize,
-    pub error: bool,
-    pub sent: Option<Instant>,
-    pub done: Option<usize>,
+    /// `None` while loading; with whether they are bound
+    pub list: Option<Vec<(Profile, bool)>>,
+    pub selected: usize,
+    /// Waits for the server
+    pub busy: bool,
+    pub error: Option<Error>,
 }
 
-impl IssueForm {
-    fn text(&mut self) -> Option<&mut String> {
-        match self.focus {
-            F_NAME => Some(&mut self.name),
-            F_SAN => Some(&mut self.san),
-            F_COMMENT => Some(&mut self.comment),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
 pub enum Overlay {
-    Palette { query: String, selected: usize },
-    Issue(IssueForm),
-    Cert(usize),
+    Palette {
+        query: String,
+        selected: usize,
+    },
+    Form(Box<Form>),
+    /// The selected certificate or CA
+    Cert,
+    Ca,
+    Users(Users),
+    Servers {
+        list: Vec<(String, String)>,
+        selected: usize,
+    },
+    Show {
+        title: String,
+        sections: Vec<Section>,
+        note: String,
+        scroll: usize,
+    },
     Help,
 }
 
+type Done = Box<dyn FnOnce(&mut App) + Send>;
+
 pub struct App {
+    pub ctx: Context,
     pub lang: Lang,
     pub theme: Theme,
     pub reduced: bool,
     pub page: Page,
-    pub cas: Vec<Ca>,
-    pub certs: Vec<Cert>,
+    pub data: Data,
+    /// Whether `data` comes from the server
+    pub loaded: Option<Instant>,
+    /// Why there is no data
+    pub problem: Option<Error>,
+    client: Option<Arc<Client>>,
+    /// Names in certificates by UUID; `None` while they are fetched
+    pub names: HashMap<String, Option<Vec<String>>>,
     pub cert: usize,
     pub ca: usize,
+    pub tool: usize,
+    pub entry: usize,
     pub focus: Option<Body>,
     pub search: String,
     pub searching: bool,
     pub overlay: Option<Overlay>,
-    pub toast: Option<(String, Instant)>,
+    /// Text, and whether it is good news
+    pub toast: Option<(String, bool, Instant)>,
     pub started: Instant,
     pub splash: bool,
     pub page_since: Instant,
     pub overlay_since: Instant,
+    selected_since: Instant,
     /// What can be clicked, filled while drawing; later entries are on top
     pub hits: Vec<(Rect, Action)>,
     pub mouse: Option<(u16, u16)>,
     pub quit: bool,
+    /// Running threads whose result is awaited
+    pub pending: usize,
+    /// Results for an earlier server are dropped
+    epoch: u64,
+    serial: u64,
+    sender: Sender<Done>,
+    results: Receiver<Done>,
 }
 
 impl App {
-    pub fn new(lang: Lang, theme: Theme, reduced: bool) -> Self {
+    pub fn new(ctx: Context, theme: Theme) -> Self {
         let now = Instant::now();
+        let (sender, results) = channel();
+        let (lang, reduced) = (ctx.lang, ctx.still);
         Self {
+            ctx,
             lang,
             theme,
             reduced,
             page: Page::Dashboard,
-            cas: demo::cas(),
-            certs: demo::certs(),
+            data: Data::default(),
+            loaded: None,
+            problem: None,
+            client: None,
+            names: HashMap::new(),
             cert: 0,
             ca: 0,
+            tool: 0,
+            entry: 0,
             focus: None,
             search: String::new(),
             searching: false,
@@ -174,10 +276,143 @@ impl App {
             splash: !reduced,
             page_since: now,
             overlay_since: now,
+            selected_since: now,
             hits: Vec::new(),
             mouse: None,
             quit: false,
+            pending: 0,
+            epoch: 0,
+            serial: 0,
+            sender,
+            results,
         }
+    }
+
+    // ---- work in the background ----
+
+    fn spawn<T: Send + 'static>(
+        &mut self,
+        job: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut App, T) + Send + 'static,
+    ) {
+        self.pending += 1;
+        let (sender, epoch) = (self.sender.clone(), self.epoch);
+        std::thread::spawn(move || {
+            let result = job();
+            let _ = sender.send(Box::new(move |app: &mut App| {
+                app.pending -= 1;
+                if app.epoch == epoch {
+                    done(app, result);
+                }
+            }));
+        });
+    }
+
+    /// Opens the server of the context
+    pub fn connect(&mut self) {
+        self.epoch += 1;
+        self.client = None;
+        self.data = Data::default();
+        self.loaded = None;
+        self.problem = None;
+        self.names.clear();
+        self.focus = None;
+        self.search.clear();
+        let ctx = self.ctx.clone();
+        self.spawn(
+            move || {
+                let client = Arc::new(ctx.client()?);
+                let data = data::load(&client);
+                Ok((client, data))
+            },
+            |app, result: Result<(Arc<Client>, Result<Data>)>| match result {
+                Ok((client, data)) => {
+                    app.client = Some(client);
+                    app.receive(data);
+                }
+                Err(e) => app.receive(Err(e)),
+            },
+        );
+    }
+
+    fn reload(&mut self) {
+        match self.client.clone() {
+            Some(client) => self.spawn(move || data::load(&client), App::receive),
+            None => self.connect(),
+        }
+    }
+
+    fn receive(&mut self, result: Result<Data>) {
+        let new = match result {
+            Ok(new) => new,
+            Err(e) => {
+                let sign_in = e.kind == Kind::SignIn;
+                if self.loaded.is_some() && !sign_in {
+                    // Tried again after the usual time
+                    self.loaded = Some(Instant::now());
+                    self.toast(e.message, false);
+                } else {
+                    self.problem = Some(e);
+                }
+                if sign_in && self.overlay.is_none() {
+                    self.act(Action::SignIn);
+                }
+                return;
+            }
+        };
+        let cert = self.data.certs.get(self.cert).map(|c| c.uuid.clone());
+        let ca = self.data.cas.get(self.ca).map(|c| c.uuid.clone());
+        let focus = self.focus.and_then(|b| match b {
+            Body::Ca(i) => self.data.cas.get(i).map(|c| c.uuid.clone()),
+            Body::Cert(i) => self.data.certs.get(i).map(|c| c.uuid.clone()),
+        });
+        let first = self.loaded.is_none();
+        self.data = new;
+        self.loaded = Some(Instant::now());
+        self.problem = None;
+        self.cert = self.find_cert(cert.as_deref()).unwrap_or(usize::MAX);
+        self.first_match();
+        let tree = self.ca_tree();
+        self.ca = self.find_ca(ca.as_deref()).or(tree.first().map(|t| t.0)).unwrap_or(0);
+        self.focus =
+            self.find_ca(focus.as_deref()).map(Body::Ca).or_else(|| self.find_cert(focus.as_deref()).map(Body::Cert));
+        self.entry = self.entry.min(self.data.activity.len().saturating_sub(1));
+        if first && !self.splash {
+            self.page_since = Instant::now();
+        }
+    }
+
+    fn find_cert(&self, uuid: Option<&str>) -> Option<usize> {
+        self.data.certs.iter().position(|c| Some(c.uuid.as_str()) == uuid)
+    }
+
+    fn find_ca(&self, uuid: Option<&str>) -> Option<usize> {
+        self.data.cas.iter().position(|c| Some(c.uuid.as_str()) == uuid)
+    }
+
+    /// The names are not in the list of the server, so they are fetched for the certificate that is looked at
+    fn fetch_names(&mut self) {
+        let looking = matches!(self.overlay, Some(Overlay::Cert)) || self.page == Page::Certs;
+        if !looking || self.selected_since.elapsed() < Duration::from_millis(150) {
+            return;
+        }
+        let (Some(cert), Some(client)) = (self.data.certs.get(self.cert), self.client.clone()) else { return };
+        let uuid = cert.uuid.clone();
+        if self.names.contains_key(&uuid) {
+            return;
+        }
+        self.names.insert(uuid.clone(), None);
+        let wanted = uuid.clone();
+        self.spawn(
+            move || client.pem("ssl", &wanted, false, false).and_then(|pem| x509::read(&pem)).map(|i| i.names),
+            move |app, names| {
+                app.names.insert(uuid, Some(names.unwrap_or_default()));
+            },
+        );
+    }
+
+    fn toast(&mut self, text: String, good: bool) {
+        self.toast = Some((text, good, Instant::now()));
     }
 
     /// Milliseconds since `at`; everything is already in place with reduced motion
@@ -186,35 +421,36 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        while let Ok(done) = self.results.try_recv() {
+            done(self);
+        }
         if self.splash && self.started.elapsed() > SPLASH {
             self.end_splash();
         }
-        if self.toast.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(4)) {
+        // Bad news stay a little longer
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|(_, good, at)| at.elapsed() > Duration::from_secs(if *good { 4 } else { 8 }))
+        {
             self.toast = None;
         }
-        let issued = match &self.overlay {
-            Some(Overlay::Issue(f)) if f.done.is_none() && f.sent.is_some_and(|t| t.elapsed() > ISSUING) => {
-                Some(f.clone())
-            }
+        self.fetch_names();
+        let idle = self.pending == 0 && self.overlay.is_none() && self.client.is_some();
+        if idle && self.loaded.is_some_and(|at| at.elapsed() > REFRESH) {
+            self.reload();
+        }
+    }
+
+    /// Address of the server, empty before it is known
+    pub fn server(&self) -> &str {
+        self.client.as_ref().map_or("", |c| &c.url)
+    }
+
+    pub fn busy(&self) -> Option<&Busy> {
+        match &self.overlay {
+            Some(Overlay::Form(f)) => f.busy.as_ref(),
             _ => None,
-        };
-        if let Some(mut form) = issued {
-            let mut sans = vec![form.name.trim().to_string()];
-            sans.extend(form.san.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
-            let days = VALIDITY[form.validity];
-            let comment = if form.comment.trim().is_empty() { form.name.trim() } else { form.comment.trim() };
-            self.certs.push(Cert {
-                uuid: demo::uuid(&format!("{}{}", form.name, self.certs.len())),
-                name: form.name.trim().into(),
-                comment: comment.into(),
-                ca: self.issuers()[form.ca],
-                algorithm: ALGORITHMS[form.algorithm].into(),
-                sans,
-                days,
-                validity: days,
-            });
-            form.done = Some(self.certs.len() - 1);
-            self.overlay = Some(Overlay::Issue(form));
         }
     }
 
@@ -223,78 +459,140 @@ impl App {
         let moving = self.splash
             || self.since(self.page_since) < 900.0
             || self.since(self.overlay_since) < 300.0
-            || matches!(&self.overlay, Some(Overlay::Issue(f)) if f.sent.is_some() && f.done.is_none());
+            || matches!(&self.overlay, Some(Overlay::Form(f)) if f.task == Task::Issue && f.busy.is_some());
         if moving {
             Duration::from_millis(33)
-        } else if self.page == Page::Dashboard && !self.reduced && self.overlay.is_none() {
+        } else if self.pending > 0 || (self.page == Page::Dashboard && !self.reduced && self.overlay.is_none()) {
             Duration::from_millis(90)
         } else {
-            Duration::from_millis(400)
+            // Long enough to stay quiet, short enough for names of a new selection
+            Duration::from_millis(250)
         }
     }
 
-    /// CAs that sign certificates and can be used now
-    pub fn issuers(&self) -> Vec<usize> {
-        (0..self.cas.len())
-            .filter(|&i| self.cas[i].available && self.cas[i].parent.is_some())
-            .filter(|&i| !self.cas.iter().any(|c| c.parent == Some(i)))
-            .collect()
-    }
+    // ---- what is shown ----
 
-    /// Certificates matching the search, the most urgent first
+    /// Certificates matching the search, the most urgent first and revoked ones last
     pub fn visible_certs(&self) -> Vec<usize> {
         let q = self.search.to_lowercase();
-        let mut v: Vec<usize> = (0..self.certs.len())
+        let certs = &self.data.certs;
+        let mut v: Vec<usize> = (0..certs.len())
             .filter(|&i| {
-                let c = &self.certs[i];
-                [&c.name, &c.comment, &c.uuid, &self.cas[c.ca].name].iter().any(|s| s.to_lowercase().contains(&q))
+                let c = &certs[i];
+                let ca = c.ca.map_or("", |a| &self.data.cas[a].name);
+                [&c.name, ca, &c.uuid, &c.owner].iter().any(|s| s.to_lowercase().contains(&q))
             })
             .collect();
-        v.sort_by_key(|&i| self.certs[i].days);
+        v.sort_by_key(|&i| (certs[i].revoked, certs[i].days));
         v
     }
 
     /// CAs in tree order with their depth
     pub fn ca_tree(&self) -> Vec<(usize, usize)> {
-        fn walk(cas: &[Ca], parent: Option<usize>, depth: usize, out: &mut Vec<(usize, usize)>) {
+        fn walk(cas: &[data::Ca], parent: Option<usize>, depth: usize, out: &mut Vec<(usize, usize)>) {
             for i in (0..cas.len()).filter(|&i| cas[i].parent == parent) {
                 out.push((i, depth));
                 walk(cas, Some(i), depth + 1, out);
             }
         }
         let mut out = Vec::new();
-        walk(&self.cas, None, 0, &mut out);
+        walk(&self.data.cas, None, 0, &mut out);
         out
     }
 
     pub fn count(&self, phase: Phase) -> usize {
-        self.certs.iter().filter(|c| c.phase() == phase).count()
+        self.data.certs.iter().filter(|c| c.phase() == phase).count()
     }
 
-    pub fn commands(&self, query: &str) -> Vec<(String, &'static str, Action)> {
-        let l = self.lang;
-        let mut v: Vec<(String, &'static str, Action)> = vec![
-            (l.t("Issue a certificate", "签发证书").into(), "n", Action::Issue),
-            (l.t("Search certificates", "搜索证书").into(), "/", Action::Search),
-        ];
-        for (i, p) in Page::ALL.into_iter().enumerate() {
-            v.push((format!("{} {}", l.t("Go to", "前往"), p.title(l)), ["1", "2", "3", "4", "5"][i], Action::Go(p)));
+    /// For the selected certificate or CA, whichever is in front
+    pub fn verbs(&self) -> Vec<Verb> {
+        if self.on_ca() {
+            let Some(c) = self.data.cas.get(self.ca) else { return Vec::new() };
+            let mut v = vec![Verb::Export];
+            if c.managed {
+                if !c.revoked {
+                    v.insert(0, Verb::Renew);
+                    v.extend([Verb::Users, Verb::Toggle]);
+                }
+                v.push(Verb::Comment);
+                if !c.revoked && !c.root {
+                    v.push(Verb::Revoke);
+                }
+                v.push(Verb::Delete);
+            }
+            return v;
         }
-        v.push((l.t("Switch light / dark theme", "切换深色 / 浅色主题").into(), "t", Action::Theme));
-        v.push((l.t("Switch language to 中文", "切换语言为 English").into(), "l", Action::Lang));
-        v.push((l.t("Keyboard shortcuts", "键盘快捷键").into(), "?", Action::Help));
-        v.push((l.t("Quit", "退出").into(), "q", Action::Quit));
+        let on_cert = matches!(self.overlay, Some(Overlay::Cert)) || self.page == Page::Certs;
+        match self.data.certs.get(self.cert) {
+            Some(c) if on_cert && c.revoked => vec![Verb::Export, Verb::Comment, Verb::Delete],
+            Some(_) if on_cert => vec![Verb::Renew, Verb::Export, Verb::Comment, Verb::Revoke, Verb::Delete],
+            _ => Vec::new(),
+        }
+    }
+
+    fn on_ca(&self) -> bool {
+        match self.overlay {
+            Some(Overlay::Ca) => true,
+            Some(Overlay::Cert) => false,
+            _ => self.page == Page::Cas,
+        }
+    }
+
+    pub fn ca_available(&self) -> bool {
+        self.data.cas.get(self.ca).is_none_or(|c| c.available)
+    }
+
+    pub fn commands(&self, query: &str) -> Vec<(String, String, Action)> {
+        let l = self.lang;
+        let mut v: Vec<(String, String, Action)> = Vec::new();
+        let mut add = |name: String, key: &str, action| v.push((name, key.to_string(), action));
+        let selected = if self.on_ca() {
+            self.data.cas.get(self.ca).map(|c| &c.name)
+        } else {
+            self.data.certs.get(self.cert).map(|c| &c.name)
+        };
+        if let Some(name) = selected {
+            for verb in self.verbs() {
+                let label = verb.label(l, self.ca_available());
+                add(format!("{label}: {name}"), &verb.key().to_string(), Action::Do(verb));
+            }
+        }
+        add(l.t("Issue a certificate", "签发证书").into(), "n", Action::Issue);
+        add(l.t("Search certificates", "搜索证书").into(), "/", Action::Search);
+        if self.data.user.as_ref().is_some_and(|u| u.role > 1) {
+            add(l.t("Create a CA", "创建 CA").into(), "a", Action::CreateCa);
+            add(l.t("Import a CA", "导入 CA").into(), "i", Action::ImportCa);
+        }
+        for (i, name) in tools(l).into_iter().enumerate() {
+            add(format!("{}: {name}", l.t("Tool", "工具")), "", Action::Tool(i));
+        }
+        for (i, p) in Page::ALL.into_iter().enumerate() {
+            add(format!("{} {}", l.t("Go to", "前往"), p.title(l)), &(i + 1).to_string(), Action::Go(p));
+        }
+        add(l.t("Refresh", "刷新").into(), "F5", Action::Refresh);
+        add(l.t("Switch server", "切换服务器").into(), "w", Action::Servers);
+        add(l.t("Sign in to a server", "登录服务器").into(), "", Action::SignIn);
+        if self.client.as_ref().is_some_and(|c| c.stores()) {
+            add(l.t("Sign out", "退出登录").into(), "", Action::SignOut);
+        }
+        add(l.t("Switch light / dark theme", "切换深色 / 浅色主题").into(), "t", Action::Theme);
+        add(l.t("Switch language to 中文", "切换语言为 English").into(), "l", Action::Lang);
+        add(l.t("Keyboard shortcuts", "键盘快捷键").into(), "?", Action::Help);
+        add(l.t("Quit", "退出").into(), "q", Action::Quit);
         let q = query.to_lowercase();
         v.retain(|(name, _, _)| name.to_lowercase().contains(&q));
         if !q.is_empty() {
-            for i in 0..self.certs.len() {
-                if self.certs[i].name.contains(&q) {
-                    v.push((self.certs[i].name.clone(), "", Action::OpenCert(i)));
-                }
+            for (i, c) in self.data.certs.iter().enumerate().filter(|(_, c)| c.name.to_lowercase().contains(&q)) {
+                v.push((c.name.clone(), "SSL".into(), Action::OpenCert(i)));
+            }
+            for (i, c) in self.data.cas.iter().enumerate().filter(|(_, c)| c.name.to_lowercase().contains(&q)) {
+                v.push((c.name.clone(), "CA".into(), Action::OpenCa(i)));
             }
         }
         v
     }
+
+    // ---- actions ----
 
     fn end_splash(&mut self) {
         self.splash = false;
@@ -304,6 +602,12 @@ impl App {
     fn show(&mut self, overlay: Overlay) {
         self.overlay = Some(overlay);
         self.overlay_since = Instant::now();
+    }
+
+    fn show_form(&mut self, mut form: Form) {
+        self.serial += 1;
+        form.serial = self.serial;
+        self.show(Overlay::Form(Box::new(form)));
     }
 
     pub fn act(&mut self, action: Action) {
@@ -317,26 +621,79 @@ impl App {
                     self.page_since = Instant::now();
                 }
             }
-            Action::PickCert(i) if self.cert == i => self.show(Overlay::Cert(i)),
-            Action::PickCert(i) => self.cert = i,
+            Action::PickCert(i) if self.cert == i => self.show(Overlay::Cert),
+            Action::PickCert(i) => self.select(i),
+            Action::PickCa(i) if self.ca == i => self.show(Overlay::Ca),
             Action::PickCa(i) => self.ca = i,
             Action::OpenCert(i) => {
-                self.cert = i;
-                self.show(Overlay::Cert(i));
+                self.select(i);
+                self.show(Overlay::Cert);
+            }
+            Action::OpenCa(i) => {
+                self.ca = i;
+                self.show(Overlay::Ca);
             }
             Action::Focus(Body::Cert(i)) => self.act(Action::OpenCert(i)),
-            Action::Focus(Body::Ca(i)) => {
-                self.ca = i;
-                self.act(Action::Go(Page::Cas));
+            Action::Focus(Body::Ca(i)) => self.act(Action::OpenCa(i)),
+            Action::Do(verb) => self.perform(verb),
+            Action::Issue => self.show_form(Form::issue(&self.data.cas)),
+            Action::CreateCa => self.show_form(Form::ca_create(&self.data.cas)),
+            Action::ImportCa => self.show_form(Form::ca_import()),
+            Action::Tool(n) => {
+                self.tool = n;
+                self.show_form(Form::tool(n));
             }
-            Action::Issue => self.show(Overlay::Issue(IssueForm { validity: 1, ..Default::default() })),
+            Action::Refresh => {
+                self.problem = None;
+                self.reload();
+            }
+            Action::Servers => {
+                let list = forms::servers();
+                let url = self.client.as_ref().map(|c| c.url.clone());
+                let selected = list.iter().position(|s| Some(&s.1) == url.as_ref()).unwrap_or(0);
+                self.show(Overlay::Servers { list, selected });
+            }
+            Action::Server(n) => {
+                let Some(Overlay::Servers { list, .. }) = &self.overlay else { return };
+                match list.get(n).cloned() {
+                    Some((name, _)) => {
+                        self.overlay = None;
+                        self.use_server(name);
+                    }
+                    None => self.show_form(Form::login("")),
+                }
+            }
+            Action::SignIn => {
+                // The server that asked for it, else an empty field
+                let url = self.client.as_ref().map(|c| c.url.clone()).or_else(|| {
+                    let wanted = self.ctx.server.as_deref();
+                    Config::load().ok().and_then(|c| c.server(wanted).ok()).map(|s| s.url)
+                });
+                self.show_form(Form::login(url.as_deref().unwrap_or("")));
+            }
+            Action::SignOut => {
+                let Some(client) = self.client.clone().filter(|c| c.stores()) else { return };
+                self.spawn(
+                    move || {
+                        let told = client.sign_out();
+                        config::remove_credential(&client.url).and(told)
+                    },
+                    |app, result| {
+                        if let Err(e) = result {
+                            app.toast(e.message, false);
+                        }
+                        app.connect();
+                    },
+                );
+            }
+            Action::User(n) => self.toggle_user(n),
             Action::Palette => self.show(Overlay::Palette { query: String::new(), selected: 0 }),
             Action::Run(i) => {
                 if let Some(Overlay::Palette { query, .. }) = &self.overlay {
-                    let command = self.commands(query).get(i).map(|c| c.2);
+                    let query = query.clone();
                     self.overlay = None;
-                    if let Some(a) = command {
-                        self.act(a);
+                    if let Some(command) = self.commands(&query).get(i) {
+                        self.act(command.2);
                     }
                 }
             }
@@ -345,18 +702,54 @@ impl App {
                 self.searching = true;
             }
             Action::Field(n) => {
-                if let Some(Overlay::Issue(f)) = &mut self.overlay {
+                if let Some(f) = self.form() {
                     f.focus = n;
                 }
             }
             Action::Choose(field, n) => {
-                if let Some(Overlay::Issue(f)) = &mut self.overlay {
+                if let Some(Overlay::Form(f)) = &mut self.overlay {
                     f.focus = field;
-                    match field {
-                        F_CA => f.ca = n,
-                        F_ALGORITHM => f.algorithm = n,
-                        _ => f.validity = n,
+                    if let Input::Choice { chosen, .. } = &mut f.fields[field].input {
+                        *chosen = n;
                     }
+                    f.error = None;
+                    f.changed(&self.data.cas);
+                }
+            }
+            Action::Browse(n) => {
+                if let Some(f) = self.form() {
+                    if let Some(Input::Path { directory }) = f.fields.get(n).map(|f| f.input.clone()) {
+                        f.focus = n;
+                        f.browser = Some(Browser::open(n, directory, &f.fields[n].text));
+                    }
+                }
+            }
+            Action::Entry(n) => {
+                if let Some(f) = self.form() {
+                    let Some(b) = &mut f.browser else { return };
+                    if let Some(path) = b.enter(n) {
+                        let field = b.field;
+                        f.fields[field].set(&path.display().to_string());
+                        f.browser = None;
+                    }
+                }
+            }
+            Action::TakeDirectory => {
+                if let Some(f) = self.form() {
+                    if let Some(b) = f.browser.take() {
+                        f.fields[b.field].set(&b.at.display().to_string());
+                    }
+                }
+            }
+            Action::OpenLink => {
+                if let Some(w) = self.busy().and_then(|b| b.waiting.as_ref()) {
+                    login::open_browser(&w.url);
+                }
+            }
+            Action::CopyLink => {
+                if let Some(url) = self.busy().and_then(|b| b.waiting.as_ref()).map(|w| w.url.clone()) {
+                    copy(&url);
+                    self.toast(tr!("Link copied, if your terminal allows it", "已复制链接（需要终端支持）"), true);
                 }
             }
             Action::Submit => self.submit(),
@@ -364,33 +757,243 @@ impl App {
                 let mode = if self.theme.mode == Mode::Dark { Mode::Light } else { Mode::Dark };
                 self.theme = Theme::new(mode, self.theme.depth);
             }
-            Action::Lang => self.lang = if self.lang == Lang::En { Lang::Zh } else { Lang::En },
+            Action::Lang => {
+                self.lang = if self.lang == Lang::En { Lang::Zh } else { Lang::En };
+                self.ctx.lang = self.lang;
+                lang::set(self.lang);
+            }
             Action::Help => self.show(Overlay::Help),
-            Action::Close => self.overlay = None,
+            Action::Close => {
+                if let Some(busy) = self.busy() {
+                    busy.cancel.store(true, Ordering::Relaxed);
+                }
+                self.overlay = None;
+            }
             Action::Nothing => {}
             Action::Quit => self.quit = true,
         }
     }
 
-    fn submit(&mut self) {
-        let Some(Overlay::Issue(f)) = &mut self.overlay else { return };
-        if let Some(i) = f.done {
-            self.cert = i;
-            self.search.clear();
-            self.toast = Some((self.lang.t("Certificate issued", "证书已签发").into(), Instant::now()));
-            self.act(Action::Go(Page::Certs));
-        } else if f.name.trim().is_empty() {
-            f.error = true;
-            f.focus = F_NAME;
-        } else if f.sent.is_none() {
-            f.sent = Some(Instant::now());
+    /// The dialog, as long as it can be edited
+    fn form(&mut self) -> Option<&mut Form> {
+        match &mut self.overlay {
+            Some(Overlay::Form(f)) if f.busy.is_none() && f.done.is_none() => Some(f),
+            _ => None,
         }
     }
+
+    fn select(&mut self, cert: usize) {
+        if self.cert != cert {
+            self.cert = cert;
+            self.selected_since = Instant::now();
+        }
+    }
+
+    fn use_server(&mut self, name: String) {
+        // Also for the commands, like `cvcli server use`
+        if let Ok(mut config) = Config::load() {
+            config.current = Some(name.clone());
+            let _ = config.save();
+        }
+        self.ctx.server = Some(name);
+        self.connect();
+    }
+
+    fn perform(&mut self, verb: Verb) {
+        if !self.verbs().contains(&verb) {
+            return;
+        }
+        if !self.on_ca() {
+            let cert = &self.data.certs[self.cert];
+            return self.show_form(match verb {
+                Verb::Renew => Form::renew(cert),
+                Verb::Export => Form::export(cert),
+                Verb::Comment => Form::comment(cert),
+                Verb::Revoke => Form::revoke(cert),
+                _ => Form::delete(cert),
+            });
+        }
+        let ca = &self.data.cas[self.ca];
+        let below = self.data.cas.iter().filter(|c| c.parent == Some(self.ca)).count()
+            + self.data.certs.iter().filter(|c| c.ca == Some(self.ca)).count();
+        self.show_form(match verb {
+            Verb::Renew => Form::ca_renew(ca),
+            Verb::Export => Form::ca_export(ca),
+            Verb::Comment => Form::ca_comment(ca),
+            Verb::Revoke => Form::ca_end(ca, below, true),
+            Verb::Delete => Form::ca_end(ca, below, false),
+            Verb::Toggle if ca.available => Form::ca_disable(ca),
+            Verb::Toggle => {
+                let (Some(client), uuid) = (self.client.clone(), ca.uuid.clone()) else { return };
+                return self.spawn(
+                    move || forms::set_available(&client, &uuid, true),
+                    |app, result| match result {
+                        Ok(()) => {
+                            app.toast(tr!("CA enabled", "CA 已启用"), true);
+                            app.reload();
+                        }
+                        Err(e) => app.toast(e.message, false),
+                    },
+                );
+            }
+            Verb::Users => {
+                let (uuid, name) = (ca.uuid.clone(), ca.name.clone());
+                self.show(Overlay::Users(Users {
+                    ca: uuid.clone(),
+                    name,
+                    list: None,
+                    selected: 0,
+                    busy: false,
+                    error: None,
+                }));
+                return self.load_users(uuid);
+            }
+        });
+    }
+
+    fn load_users(&mut self, ca: String) {
+        let Some(client) = self.client.clone() else { return };
+        let wanted = ca.clone();
+        self.spawn(
+            move || -> Result<Vec<(Profile, bool)>> {
+                let mut all: Vec<(Profile, bool)> =
+                    client.ca_users(&wanted, true)?.into_iter().map(|u| (u, true)).collect();
+                all.extend(client.ca_users(&wanted, false)?.into_iter().map(|u| (u, false)));
+                Ok(all)
+            },
+            move |app, result| {
+                if let Some(Overlay::Users(u)) = &mut app.overlay {
+                    if u.ca == ca {
+                        match result {
+                            Ok(list) => u.list = Some(list),
+                            Err(e) => u.error = Some(e),
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    fn toggle_user(&mut self, n: usize) {
+        let Some(client) = self.client.clone() else { return };
+        let Some(Overlay::Users(u)) = &mut self.overlay else { return };
+        u.selected = n;
+        let Some((user, bound)) = u.list.as_ref().and_then(|l| l.get(n)) else { return };
+        if u.busy {
+            return;
+        }
+        let (ca, name, bind) = (u.ca.clone(), user.username.clone(), !bound);
+        u.busy = true;
+        u.error = None;
+        let target = (ca.clone(), name.clone());
+        self.spawn(
+            move || client.bind(&ca, &[name], bind),
+            move |app, result| {
+                let Some(Overlay::Users(u)) = &mut app.overlay else { return };
+                if u.ca != target.0 {
+                    return;
+                }
+                u.busy = false;
+                match result {
+                    Ok(()) => {
+                        let user = u.list.iter_mut().flatten().find(|x| x.0.username == target.1);
+                        user.into_iter().for_each(|x| x.1 = bind);
+                    }
+                    Err(e) => u.error = Some(e),
+                }
+            },
+        );
+    }
+
+    fn submit(&mut self) {
+        let Some(Overlay::Form(f)) = &mut self.overlay else { return };
+        if let Some(uuid) = f.done.clone() {
+            self.search.clear();
+            self.act(Action::Go(Page::Certs));
+            if let Some(i) = self.find_cert(Some(&uuid)) {
+                self.select(i);
+            }
+            return;
+        }
+        if f.busy.is_some() {
+            return;
+        }
+        let job = match f.plan(&self.ctx, self.client.clone(), &self.data.cas) {
+            Ok(job) => job,
+            Err(e) => {
+                f.error = Some(e);
+                return;
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        f.error = None;
+        f.busy = Some(Busy { since: Instant::now(), waiting: None, cancel: cancel.clone() });
+        let (serial, sender) = (f.serial, self.sender.clone());
+        let show = move |waiting| {
+            let _ = sender.send(Box::new(move |app: &mut App| {
+                if let Some(busy) = app.form_of(serial).and_then(|f| f.busy.as_mut()) {
+                    busy.waiting = Some(waiting);
+                }
+            }));
+        };
+        let progress = Progress { show: Box::new(show), cancel };
+        self.spawn(move || job(&progress), move |app, result| app.finish(serial, result));
+    }
+
+    fn form_of(&mut self, serial: u64) -> Option<&mut Form> {
+        match &mut self.overlay {
+            Some(Overlay::Form(f)) if f.serial == serial => Some(f),
+            _ => None,
+        }
+    }
+
+    /// The dialog may have been closed in the meantime; then a message tells the result
+    fn finish(&mut self, serial: u64, result: Result<Outcome>) {
+        let open = self.form_of(serial).is_some();
+        match result {
+            Ok(Outcome::Changed(text)) => {
+                if open {
+                    self.overlay = None;
+                }
+                self.toast(text, true);
+                self.reload();
+            }
+            Ok(Outcome::Issued(uuid)) => {
+                match self.form_of(serial) {
+                    Some(f) => f.done = Some(uuid),
+                    None => self.toast(tr!("Certificate issued", "证书已签发"), true),
+                }
+                self.reload();
+            }
+            Ok(Outcome::Show { title, sections, note }) if open => {
+                self.show(Overlay::Show { title, sections, note, scroll: 0 });
+            }
+            Ok(Outcome::Show { title, .. }) => self.toast(title, true),
+            Ok(Outcome::SignedIn(name)) => {
+                if open {
+                    self.overlay = None;
+                }
+                self.ctx.server = Some(name);
+                self.connect();
+            }
+            Err(e) => match self.form_of(serial) {
+                Some(f) => {
+                    f.busy = None;
+                    f.error = Some(e);
+                }
+                // Closing the dialog was the cancellation
+                None if e.kind == Kind::NotApproved => {}
+                None => self.toast(e.message, false),
+            },
+        }
+    }
+
+    // ---- input ----
 
     pub fn handle(&mut self, event: Event) {
         match event {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k),
-            Event::Paste(text) => text.chars().filter(|c| !c.is_control()).for_each(|c| self.typed(c)),
+            Event::Paste(text) => self.paste(&text),
             Event::Mouse(m) => {
                 self.mouse = Some((m.column, m.row));
                 match m.kind {
@@ -400,8 +1003,8 @@ impl App {
                             self.act(a);
                         }
                     }
-                    MouseEventKind::ScrollDown => self.step(1),
-                    MouseEventKind::ScrollUp => self.step(-1),
+                    MouseEventKind::ScrollDown => self.scroll(1),
+                    MouseEventKind::ScrollUp => self.scroll(-1),
                     MouseEventKind::Moved if self.overlay.is_none() => {
                         if let Some(Action::Focus(b)) = self.hit(m.column, m.row) {
                             self.focus = Some(b);
@@ -414,8 +1017,27 @@ impl App {
         }
     }
 
+    /// The wheel does not move between the fields of a dialog
+    fn scroll(&mut self, by: i32) {
+        if !matches!(&self.overlay, Some(Overlay::Form(f)) if f.browser.is_none()) {
+            self.step(by);
+        }
+    }
+
     pub fn hit(&self, x: u16, y: u16) -> Option<Action> {
         self.hits.iter().rev().find(|(r, _)| r.contains((x, y).into())).map(|h| h.1)
+    }
+
+    fn paste(&mut self, text: &str) {
+        if let Some(field) = self.form().filter(|f| f.browser.is_none()).and_then(Form::current) {
+            if matches!(field.input, Input::Path { directory: false }) && text.contains("-----BEGIN ") {
+                field.set("");
+                // Terminals send carriage returns for line breaks
+                field.pasted = Some(text.replace("\r\n", "\n").replace('\r', "\n"));
+                return;
+            }
+        }
+        text.trim_end_matches(['\r', '\n']).chars().filter(|c| !c.is_control()).for_each(|c| self.typed(c));
     }
 
     fn typed(&mut self, c: char) {
@@ -424,10 +1046,10 @@ impl App {
                 query.push(c);
                 *selected = 0;
             }
-            Some(Overlay::Issue(f)) if f.sent.is_none() => {
-                f.error = false;
-                if let Some(t) = f.text() {
-                    t.push(c);
+            Some(Overlay::Form(f)) if f.busy.is_none() && f.done.is_none() => {
+                f.error = None;
+                if let Some(field) = f.current() {
+                    field.insert(c);
                 }
             }
             None if self.searching => {
@@ -442,7 +1064,7 @@ impl App {
     fn first_match(&mut self) {
         let v = self.visible_certs();
         if !v.contains(&self.cert) {
-            self.cert = v.first().copied().unwrap_or(0);
+            self.select(v.first().copied().unwrap_or(0));
         }
     }
 
@@ -456,10 +1078,22 @@ impl App {
             self.end_splash();
             return;
         }
-        if ctrl && matches!(k.code, KeyCode::Char('p' | 'k')) {
-            return self.act(Action::Palette);
-        }
         if ctrl {
+            match k.code {
+                KeyCode::Char('p' | 'k') if self.busy().is_none() => self.act(Action::Palette),
+                KeyCode::Char('r') if self.overlay.is_none() => self.act(Action::Refresh),
+                KeyCode::Char('o') => {
+                    if let Some(n) = self.form().map(|f| f.focus) {
+                        self.act(Action::Browse(n));
+                    }
+                }
+                KeyCode::Char('u') => {
+                    if let Some(field) = self.form().and_then(Form::current) {
+                        field.set("");
+                    }
+                }
+                _ => {}
+            }
             return;
         }
         if self.overlay.is_some() {
@@ -483,13 +1117,18 @@ impl App {
             }
             return;
         }
+        let manages = self.page == Page::Cas && self.data.user.as_ref().is_some_and(|u| u.role > 1);
         match k.code {
             KeyCode::Char('q') => self.act(Action::Quit),
             KeyCode::Char('n') => self.act(Action::Issue),
+            KeyCode::Char('a') if manages => self.act(Action::CreateCa),
+            KeyCode::Char('i') if manages => self.act(Action::ImportCa),
             KeyCode::Char('/') => self.act(Action::Search),
+            KeyCode::Char('w') => self.act(Action::Servers),
             KeyCode::Char('t') => self.act(Action::Theme),
             KeyCode::Char('l') => self.act(Action::Lang),
             KeyCode::Char('?') => self.act(Action::Help),
+            KeyCode::F(5) => self.act(Action::Refresh),
             KeyCode::Char(c @ '1'..='5') => self.act(Action::Go(Page::ALL[c as usize - '1' as usize])),
             KeyCode::Tab | KeyCode::BackTab => {
                 let i = Page::ALL.iter().position(|&p| p == self.page).unwrap_or(0);
@@ -498,12 +1137,17 @@ impl App {
             }
             KeyCode::Down | KeyCode::Right | KeyCode::Char('j') => self.step(1),
             KeyCode::Up | KeyCode::Left | KeyCode::Char('k') => self.step(-1),
+            KeyCode::PageDown => self.step(10),
+            KeyCode::PageUp => self.step(-10),
             KeyCode::Esc => {
                 self.focus = None;
                 self.search.clear();
             }
             KeyCode::Enter => match self.page {
+                _ if self.problem.is_some() => self.act(Action::Refresh),
                 Page::Certs if !self.visible_certs().is_empty() => self.act(Action::OpenCert(self.cert)),
+                Page::Cas if !self.data.cas.is_empty() => self.act(Action::OpenCa(self.ca)),
+                Page::Tools => self.act(Action::Tool(self.tool)),
                 Page::Dashboard => {
                     if let Some(b) = self.focus {
                         self.act(Action::Focus(b));
@@ -511,18 +1155,29 @@ impl App {
                 }
                 _ => {}
             },
+            KeyCode::Char(c) => self.shortcut(c),
             _ => {}
         }
     }
 
+    fn shortcut(&mut self, c: char) {
+        if let Some(verb) = self.verbs().into_iter().find(|v| v.key() == c) {
+            self.perform(verb);
+        }
+    }
+
     fn overlay_key(&mut self, code: KeyCode) {
+        if self.form().is_some_and(|f| f.browser.is_some()) {
+            return self.browser_key(code);
+        }
         match code {
             KeyCode::Esc => return self.act(Action::Close),
             KeyCode::Down | KeyCode::Tab => return self.step(1),
             KeyCode::Up | KeyCode::BackTab => return self.step(-1),
+            KeyCode::PageDown => return self.step(10),
+            KeyCode::PageUp => return self.step(-10),
             _ => {}
         }
-        let issuers = self.issuers().len();
         match &mut self.overlay {
             Some(Overlay::Palette { query, selected }) => match code {
                 KeyCode::Enter => {
@@ -536,29 +1191,77 @@ impl App {
                 KeyCode::Char(c) => self.typed(c),
                 _ => {}
             },
-            Some(Overlay::Issue(f)) => match code {
-                KeyCode::Enter if f.focus == F_SUBMIT || f.done.is_some() => self.act(Action::Submit),
-                KeyCode::Enter => f.focus += 1,
-                KeyCode::Left | KeyCode::Right if f.sent.is_none() => {
-                    let (value, len) = match f.focus {
-                        F_CA => (&mut f.ca, issuers),
-                        F_ALGORITHM => (&mut f.algorithm, ALGORITHMS.len()),
-                        F_VALIDITY => (&mut f.validity, VALIDITY.len()),
-                        _ => return,
-                    };
-                    let by = if code == KeyCode::Right { 1 } else { len - 1 };
-                    *value = (*value + by) % len;
-                }
-                KeyCode::Backspace if f.sent.is_none() => {
-                    if let Some(t) = f.text() {
-                        t.pop();
-                    }
-                }
-                KeyCode::Char(c) => self.typed(c),
+            Some(Overlay::Form(f)) if f.busy.is_some() && f.done.is_none() => match code {
+                KeyCode::Char('o') => self.act(Action::OpenLink),
+                KeyCode::Char('y') => self.act(Action::CopyLink),
                 _ => {}
             },
-            Some(Overlay::Cert(_) | Overlay::Help) if matches!(code, KeyCode::Enter | KeyCode::Char('q')) => {
-                self.act(Action::Close);
+            Some(Overlay::Form(f)) => match code {
+                KeyCode::Enter if f.focus >= f.fields.len() || f.done.is_some() => self.act(Action::Submit),
+                KeyCode::Enter => f.step(1),
+                KeyCode::Char(c) => self.typed(c),
+                _ => {
+                    let Some(field) = f.current() else { return };
+                    match code {
+                        KeyCode::Left => field.turn(-1),
+                        KeyCode::Right => field.turn(1),
+                        KeyCode::Home => field.cursor = 0,
+                        KeyCode::End => field.cursor = field.text.chars().count(),
+                        KeyCode::Backspace => field.erase(true),
+                        KeyCode::Delete => field.erase(false),
+                        _ => return,
+                    }
+                    f.error = None;
+                    f.changed(&self.data.cas);
+                }
+            },
+            Some(Overlay::Users(u)) => match code {
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    let i = u.selected;
+                    self.act(Action::User(i));
+                }
+                KeyCode::Char('q') => self.act(Action::Close),
+                _ => {}
+            },
+            Some(Overlay::Servers { selected, .. }) => match code {
+                KeyCode::Enter => {
+                    let i = *selected;
+                    self.act(Action::Server(i));
+                }
+                KeyCode::Char('q') => self.act(Action::Close),
+                _ => {}
+            },
+            Some(Overlay::Cert | Overlay::Ca | Overlay::Help | Overlay::Show { .. }) => match code {
+                KeyCode::Enter | KeyCode::Char('q') => self.act(Action::Close),
+                KeyCode::Char(c) if matches!(self.overlay, Some(Overlay::Cert | Overlay::Ca)) => self.shortcut(c),
+                _ => {}
+            },
+            None => {}
+        }
+    }
+
+    fn browser_key(&mut self, code: KeyCode) {
+        let Some(f) = self.form() else { return };
+        let Some(b) = &mut f.browser else { return };
+        match code {
+            KeyCode::Esc => f.browser = None,
+            KeyCode::Down | KeyCode::Tab => self.step(1),
+            KeyCode::Up | KeyCode::BackTab => self.step(-1),
+            KeyCode::PageDown => self.step(10),
+            KeyCode::PageUp => self.step(-10),
+            KeyCode::Left | KeyCode::Backspace => b.up(),
+            KeyCode::Enter | KeyCode::Right => {
+                let i = b.selected;
+                self.act(Action::Entry(i));
+            }
+            KeyCode::Char(' ') if b.directory => self.act(Action::TakeDirectory),
+            // The next entry with this letter
+            KeyCode::Char(c) => {
+                let len = b.entries.len();
+                let starts = |i: &usize| b.entries[*i].0.to_lowercase().starts_with(c.to_ascii_lowercase());
+                if let Some(i) = (1..=len).map(|d| (b.selected + d) % len.max(1)).find(starts) {
+                    b.selected = i;
+                }
             }
             _ => {}
         }
@@ -574,45 +1277,83 @@ impl App {
         };
         match &mut self.overlay {
             Some(Overlay::Palette { selected, .. }) => *selected = wrap(*selected, matches),
-            Some(Overlay::Issue(f)) if f.sent.is_none() => f.focus = wrap(f.focus, F_SUBMIT + 1),
+            Some(Overlay::Form(f)) if f.busy.is_none() && f.done.is_none() => match &mut f.browser {
+                Some(b) => b.selected = stop(b.selected, b.entries.len()),
+                None => f.step(by.signum()),
+            },
+            Some(Overlay::Users(u)) => u.selected = stop(u.selected, u.list.as_ref().map_or(0, Vec::len)),
+            Some(Overlay::Servers { list, selected }) => *selected = wrap(*selected, list.len() + 1),
+            Some(Overlay::Show { scroll, .. }) => *scroll = scroll.saturating_add_signed(by as isize),
             Some(_) => {}
             None => match self.page {
                 Page::Dashboard => {
                     // From root to certificate, in the order of the data
-                    let total = self.cas.len() + self.certs.len();
+                    let cas = self.data.cas.len();
+                    let total = cas + self.data.certs.len();
+                    if total == 0 {
+                        return;
+                    }
                     let next = match self.focus {
                         None => 0,
                         Some(Body::Ca(i)) => wrap(i, total),
-                        Some(Body::Cert(i)) => wrap(self.cas.len() + i, total),
+                        Some(Body::Cert(i)) => wrap(cas + i, total),
                     };
-                    let cas = self.cas.len();
                     self.focus = Some(if next < cas { Body::Ca(next) } else { Body::Cert(next - cas) });
                 }
                 Page::Certs => {
                     let v = self.visible_certs();
                     let i = v.iter().position(|&c| c == self.cert).unwrap_or(0);
                     if let Some(&c) = v.get(stop(i, v.len())) {
-                        self.cert = c;
+                        self.select(c);
                     }
                 }
                 Page::Cas => {
                     let v = self.ca_tree();
                     let i = v.iter().position(|c| c.0 == self.ca).unwrap_or(0);
-                    self.ca = v[stop(i, v.len())].0;
+                    if let Some(c) = v.get(stop(i, v.len())) {
+                        self.ca = c.0;
+                    }
                 }
-                _ => {}
+                Page::Tools => self.tool = wrap(self.tool, 4),
+                Page::Activity => self.entry = stop(self.entry, self.data.activity.len()),
             },
         }
     }
 }
 
+/// Through the terminal (OSC 52), which also reaches the clipboard of the user over SSH
+fn copy(text: &str) {
+    use base64::Engine;
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]52;c;{}\x07", base64::engine::general_purpose::STANDARD.encode(text));
+    let _ = out.flush();
+}
+
+pub fn tools(l: Lang) -> [&'static str; 4] {
+    [
+        l.t("Inspect", "解析证书"),
+        l.t("Check a chain", "检查证书链"),
+        l.t("Check a private key", "检查私钥"),
+        l.t("Convert", "格式转换"),
+    ]
+}
+
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use crate::forms::Id;
     use crate::theme::Depth;
 
-    fn app() -> App {
-        App::new(Lang::En, Theme::new(Mode::Dark, Depth::TrueColor), true)
+    /// With fictional data and without a server
+    pub fn app(lang: Lang, theme: Theme, still: bool) -> App {
+        let mut app = App::new(Context { lang, json: false, server: None, still }, theme);
+        app.receive(Ok(data::demo()));
+        app
+    }
+
+    fn plain() -> App {
+        app(Lang::En, Theme::new(Mode::Dark, Depth::TrueColor), true)
     }
 
     fn press(app: &mut App, code: KeyCode) {
@@ -621,34 +1362,76 @@ mod tests {
 
     #[test]
     fn search_keeps_a_visible_selection() {
-        let mut a = app();
+        let mut a = plain();
         a.act(Action::Search);
         "mail".chars().for_each(|c| press(&mut a, KeyCode::Char(c)));
         assert_eq!(a.visible_certs(), vec![a.cert]);
-        assert_eq!(a.certs[a.cert].name, "mail.corp.example");
+        assert_eq!(a.data.certs[a.cert].name, "mail.corp.example");
     }
 
     #[test]
     fn an_empty_name_is_not_issued() {
-        let mut a = app();
+        let mut a = plain();
         a.act(Action::Issue);
         a.act(Action::Submit);
-        assert!(matches!(&a.overlay, Some(Overlay::Issue(f)) if f.error && f.sent.is_none()));
+        assert!(matches!(&a.overlay, Some(Overlay::Form(f)) if f.error.is_some() && f.busy.is_none() && f.focus == 0));
     }
 
     #[test]
     fn palette_runs_the_selected_command() {
-        let mut a = app();
+        let mut a = plain();
         a.act(Action::Palette);
-        "authorities".chars().for_each(|c| press(&mut a, KeyCode::Char(c)));
+        "to authorities".chars().for_each(|c| press(&mut a, KeyCode::Char(c)));
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.page, Page::Cas);
         assert!(a.overlay.is_none());
     }
 
     #[test]
+    fn letters_in_a_dialog_are_not_shortcuts() {
+        let mut a = plain();
+        a.act(Action::Go(Page::Certs));
+        press(&mut a, KeyCode::Char('c'));
+        "qdx".chars().for_each(|c| press(&mut a, KeyCode::Char(c)));
+        let Some(Overlay::Form(f)) = &a.overlay else { panic!("no dialog") };
+        assert!(f.value(Id::Comment).ends_with("qdx") && !a.quit);
+    }
+
+    #[test]
+    fn deleting_a_ca_needs_its_name() {
+        let mut a = plain();
+        a.act(Action::Go(Page::Cas));
+        press(&mut a, KeyCode::Char('d'));
+        "Wrong".chars().for_each(|c| press(&mut a, KeyCode::Char(c)));
+        a.act(Action::Submit);
+        assert!(matches!(&a.overlay, Some(Overlay::Form(f)) if f.busy.is_none() && f.error.is_some()));
+    }
+
+    #[test]
+    fn pasted_certificates_replace_the_path() {
+        let mut a = plain();
+        a.act(Action::Tool(0));
+        a.handle(Event::Paste("-----BEGIN CERTIFICATE-----\rAA==\r-----END CERTIFICATE-----\r".into()));
+        let Some(Overlay::Form(f)) = &a.overlay else { panic!("no dialog") };
+        assert!(f.get(Id::File).unwrap().pasted.as_ref().unwrap().contains("-----\nAA==\n"));
+    }
+
+    #[test]
     fn disabled_cas_cannot_issue() {
-        let a = app();
-        assert!(a.issuers().iter().all(|&i| a.cas[i].available));
+        let a = plain();
+        let v = forms::issuers(&a.data.cas);
+        assert!(!v.is_empty() && v.iter().all(|c| c.available && c.bound));
+    }
+
+    #[test]
+    fn nothing_is_selected_without_data() {
+        let mut a = plain();
+        a.receive(Ok(Data::default()));
+        for page in Page::ALL {
+            a.act(Action::Go(page));
+            for code in [KeyCode::Down, KeyCode::Enter, KeyCode::Char('e'), KeyCode::Char('d'), KeyCode::Esc] {
+                press(&mut a, code);
+            }
+        }
     }
 }

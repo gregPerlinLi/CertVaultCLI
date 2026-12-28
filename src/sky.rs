@@ -3,7 +3,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
-use crate::demo::{Ca, Cert, Phase, noise};
+use crate::data::{Ca, Cert, Phase, noise};
 use crate::theme::{Theme, blend};
 
 type Rgb = (u8, u8, u8);
@@ -71,10 +71,10 @@ pub fn layout(area: Rect, cas: &[Ca], certs: &[Cert]) -> Vec<Star> {
     let (w, h) = (area.width.max(8) as f32, area.height.max(4) as f32);
     let mut stars: Vec<Star> = Vec::new();
     let is_parent = |i: usize| cas.iter().any(|c| c.parent == Some(i));
-    let tier = |i: usize| match cas[i].parent {
-        None => 0u8,
-        Some(_) if is_parent(i) => 1,
-        Some(_) => 2,
+    let tier = |i: usize| match (cas[i].root, is_parent(i)) {
+        (true, _) => 0u8,
+        (_, true) => 1,
+        _ => 2,
     };
     // CAs without sub-CAs are spread evenly in tree order and the others sit amid their children: no chain
     // crosses another
@@ -128,14 +128,14 @@ pub fn layout(area: Rect, cas: &[Ca], certs: &[Cert]) -> Vec<Star> {
             glyph: ["◉", "●", "◆"][t as usize],
             parent: c.parent,
             urgency: 1.0 - (c.days as f32 / 30.0).clamp(0.0, 1.0),
-            life: (c.days as f32 / c.validity as f32).clamp(0.0, 1.0),
+            life: c.life(),
         });
     }
     for (i, c) in certs.iter().enumerate() {
         let siblings: Vec<usize> = (0..certs.len()).filter(|&k| certs[k].ca == c.ca).collect();
         let n = siblings.iter().position(|&k| k == i).unwrap_or(0) as f32;
         let offset = ((n + 0.5) / siblings.len() as f32 - 0.5) / ends.max(1.0);
-        let (x, y) = place(0.7 + noise(&c.uuid, 5) * 0.26, row[c.ca] + offset);
+        let (x, y) = place(0.7 + noise(&c.uuid, 5) * 0.26, c.ca.map_or(0.5, |a| row[a]) + offset);
         stars.push(Star {
             body: Body::Cert(i),
             x,
@@ -143,7 +143,7 @@ pub fn layout(area: Rect, cas: &[Ca], certs: &[Cert]) -> Vec<Star> {
             tier: 3,
             phase: c.phase(),
             glyph: if c.phase() == Phase::Expiring { "✦" } else { "•" },
-            parent: Some(c.ca),
+            parent: c.ca,
             urgency: 1.0 - (c.days as f32 / 30.0).clamp(0.0, 1.0),
             life: c.life(),
         });
@@ -180,7 +180,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, th: &Theme, stars: &[Star], focus: Opt
         for s in stars.iter().filter(|s| chain.contains(&s.body) == hot) {
             let Some(p) = s.parent.and_then(|p| stars.iter().find(|q| q.body == Body::Ca(p))) else { continue };
             let ((x0, y0), (x1, y1)) = (center(p), center(s));
-            let dim = matches!(s.phase, Phase::Expired | Phase::Disabled);
+            let dim = !matches!(s.phase, Phase::Live | Phase::Expiring);
             let color = if hot { th.accent } else { th.star_link };
             let grown = seen(s.tier);
             let steps = ((x1 - x0).abs().max((y1 - y0).abs()) * 1.5).max(2.0) as i32;
@@ -230,11 +230,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, th: &Theme, stars: &[Star], focus: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demo;
 
     #[test]
     fn stars_stay_inside_at_any_size() {
-        let (cas, certs) = (demo::cas(), demo::certs());
+        let crate::data::Data { cas, certs, .. } = crate::data::demo();
         for (w, h) in [(20, 5), (60, 14), (200, 60)] {
             let area = Rect::new(3, 2, w, h);
             let stars = layout(area, &cas, &certs);

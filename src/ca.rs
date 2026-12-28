@@ -6,8 +6,8 @@ use clap::{Args, Subcommand, ValueEnum, ValueHint};
 use clap_complete::engine::ArgValueCompleter;
 use serde_json::json;
 
-use crate::api::{Ca, Client};
-use crate::bundle;
+use crate::api::{Ca, Client, Issued};
+use crate::bundle::{self, Bundle};
 use crate::cli::{
     Context, days_left, expiry, find_ca, head, key_name, life, password_for_input, rfc3339, short, title,
 };
@@ -144,40 +144,40 @@ pub struct Confirm {
 pub struct Create {
     /// Common name of the CA
     #[arg(long)]
-    cn: String,
+    pub cn: String,
     /// CA that signs the new one; a root CA is created without it
     #[arg(long, add = ArgValueCompleter::new(completion::cas))]
-    parent: Option<String>,
+    pub parent: Option<String>,
     /// Let the new CA sign further CAs; root CAs always can
     #[arg(long, requires = "parent")]
-    allow_sub_ca: bool,
+    pub allow_sub_ca: bool,
     /// Algorithm of a root CA; intermediate CAs follow their parent
     #[arg(long, value_enum, default_value = "ec", conflicts_with = "parent")]
-    algorithm: Algorithm,
+    pub algorithm: Algorithm,
     /// Bits of the key: 2048 to 5120 for RSA, 384 or 521 for EC
     #[arg(long)]
-    key_size: Option<u32>,
+    pub key_size: Option<u32>,
     /// Validity in days
     #[arg(long, default_value_t = 1825, value_parser = clap::value_parser!(u32).range(1..=36500))]
-    days: u32,
+    pub days: u32,
     /// Name shown in CertVault; the common name by default
     #[arg(long)]
-    comment: Option<String>,
+    pub comment: Option<String>,
     /// Two-letter country code; that of the parent by default
     #[arg(long)]
-    country: Option<String>,
+    pub country: Option<String>,
     /// Province or state
     #[arg(long)]
-    province: Option<String>,
+    pub province: Option<String>,
     /// City
     #[arg(long)]
-    city: Option<String>,
+    pub city: Option<String>,
     /// Organization
     #[arg(long)]
-    organization: Option<String>,
+    pub organization: Option<String>,
     /// Organizational unit
     #[arg(long)]
-    unit: Option<String>,
+    pub unit: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -198,7 +198,7 @@ pub enum CaReason {
 }
 
 /// All CAs of the account; admins also see those they manage without being bound to them
-fn all(client: &Client) -> Result<Vec<Ca>> {
+pub fn all(client: &Client) -> Result<Vec<Ca>> {
     let mut all = client.cas()?;
     match client.managed_cas() {
         Ok(managed) => {
@@ -250,7 +250,15 @@ pub fn run(ctx: &Context, command: CaCommand) -> Result<()> {
                 None => out(&pem),
             }
         }
-        CaCommand::Create(args) => create(ctx, &client, &all, args)?,
+        CaCommand::Create(args) => {
+            let comment = args.comment.clone().unwrap_or_else(|| args.cn.clone());
+            let ca = create(&client, &all, args)?;
+            let (uuid, date) = (&ca.uuid, ctx.date(ca.not_after));
+            ctx.done(
+                json!({"uuid": uuid, "notAfter": rfc3339(ca.not_after)}),
+                &tr!("{comment} created, valid until {date}\n  {uuid}", "{comment} 已创建，有效期至 {date}\n  {uuid}"),
+            );
+        }
         CaCommand::Import { cert, key, comment } => {
             let read = |path: &PathBuf| {
                 let data = std::fs::read(path).map_err(|e| Error::from(e).context(path.display()))?;
@@ -260,25 +268,7 @@ pub fn run(ctx: &Context, command: CaCommand) -> Result<()> {
             if let Some(path) = &key {
                 found.key = read(path)?.key;
             }
-            let (Some(cert), Some(key)) = (found.certs.first(), &found.key) else {
-                return Err(Error::new(
-                    Kind::Usage,
-                    tr!("The certificate and its private key are both needed", "需要同时提供证书和私钥"),
-                )
-                .hint(tr!("For example: `cvcli ca import ca.pem ca.key`", "例如：`cvcli ca import ca.pem ca.key`")));
-            };
-            let info = x509::read_der(cert)?;
-            if !info.ca {
-                return Err(Error::failed(tr!("This is not the certificate of a CA", "这不是 CA 证书")));
-            }
-            if key.fits(cert) == Some(false) {
-                return Err(Error::failed(tr!(
-                    "The private key does not belong to the certificate",
-                    "私钥与证书不匹配"
-                )));
-            }
-            let comment = comment.unwrap_or(info.common_name);
-            let ca = client.import_ca(&bundle::pem("CERTIFICATE", cert), &key.pem(), &comment)?;
+            let (ca, comment) = import(&client, &found, comment)?;
             ctx.done(
                 json!({"uuid": ca.uuid, "notAfter": rfc3339(ca.not_after)}),
                 &tr!("{comment} was imported", "已导入 {comment}"),
@@ -412,7 +402,7 @@ fn confirmed(ctx: &Context, ca: &Ca, all: &[Ca], confirm: Confirm, verb: &str) -
     Ok(())
 }
 
-fn create(ctx: &Context, client: &Client, all: &[Ca], args: Create) -> Result<()> {
+pub fn create(client: &Client, all: &[Ca], args: Create) -> Result<Issued> {
     let parent = args.parent.as_deref().map(|p| find_ca(all, p)).transpose()?;
     let above = match parent {
         Some(p) => x509::read(&client.pem("ca", &p.uuid, false, false)?)?.subject,
@@ -451,12 +441,12 @@ fn create(ctx: &Context, client: &Client, all: &[Ca], args: Create) -> Result<()
     let organization = field(args.organization, above.organization, "--organization");
     let unit = field(args.unit, above.unit, "--unit");
     if !missing.is_empty() {
-        let missing = missing.join(ctx.t(", ", "、"));
+        let missing = missing.join(", ");
         return Err(Error::new(Kind::Usage, tr!("Missing: {missing}", "缺少参数：{missing}"))
             .hint(tr!("A CA needs the whole subject", "CA 需要完整的主体信息")));
     }
     let comment = args.comment.as_deref().unwrap_or(&args.cn);
-    let ca = client.create_ca(json!({
+    client.create_ca(json!({
         "caUuid": parent.map(|p| &p.uuid),
         "allowSubCa": parent.is_none() || args.allow_sub_ca,
         "algorithm": algorithm,
@@ -469,13 +459,27 @@ fn create(ctx: &Context, client: &Client, all: &[Ca], args: Create) -> Result<()
         "organizationalUnit": unit,
         "expiry": args.days,
         "comment": comment,
-    }))?;
-    let (uuid, date) = (&ca.uuid, ctx.date(ca.not_after));
-    ctx.done(
-        json!({"uuid": uuid, "notAfter": rfc3339(ca.not_after)}),
-        &tr!("{comment} created, valid until {date}\n  {uuid}", "{comment} 已创建，有效期至 {date}\n  {uuid}"),
-    );
-    Ok(())
+    }))
+}
+
+/// Returns the name too
+pub fn import(client: &Client, found: &Bundle, comment: Option<String>) -> Result<(Issued, String)> {
+    let (Some(cert), Some(key)) = (found.certs.first(), &found.key) else {
+        return Err(Error::new(
+            Kind::Usage,
+            tr!("The certificate and its private key are both needed", "需要同时提供证书和私钥"),
+        )
+        .hint(tr!("For example: `cvcli ca import ca.pem ca.key`", "例如：`cvcli ca import ca.pem ca.key`")));
+    };
+    let info = x509::read_der(cert)?;
+    if !info.ca {
+        return Err(Error::failed(tr!("This is not the certificate of a CA", "这不是 CA 证书")));
+    }
+    if key.fits(cert) == Some(false) {
+        return Err(Error::failed(tr!("The private key does not belong to the certificate", "私钥与证书不匹配")));
+    }
+    let comment = comment.unwrap_or(info.common_name);
+    Ok((client.import_ca(&bundle::pem("CERTIFICATE", cert), &key.pem(), &comment)?, comment))
 }
 
 fn list(ctx: &Context, all: &[Ca]) {

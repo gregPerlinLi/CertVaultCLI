@@ -136,10 +136,7 @@ const ZH: &[(&str, &str)] = &[
     ("Revoke the replaced certificate once the new one is in use", "新证书启用后吊销旧证书"),
     ("File with the API token to use; needed for timers", "存放 API 令牌的文件，定时任务建议使用"),
     ("Name of the file in certs.d; that of the certificate by default", "托管名称，默认与证书名称相同"),
-    (
-        "CertVault in the terminal. Without a command, the interface opens (still a prototype with fictional data)",
-        "在终端中使用 CertVault。不带命令时打开界面（目前仍是使用虚构数据的原型）",
-    ),
+    ("CertVault in the terminal. Without a command, the interface opens", "在终端中使用 CertVault。不带命令时打开界面"),
     ("Sign in to a server", "登录服务器"),
     ("Sign out and forget the credentials", "退出登录并删除凭据"),
     ("Show the server and the account in use", "显示当前的服务器和账户"),
