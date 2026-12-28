@@ -8,10 +8,26 @@ repository = "https://github.com/gregPerlinLi/CertVaultCLI"
 publish = false
 
 [dependencies]
+base64 = "0.23.1"
 clap = { version = "4.6", features = ["derive", "env"] }
+clap_complete = "4.6.12"
 crossterm = "0.29"
+hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
+keyring = "4.2.0"
+p12-keystore = "0.4.4"
+rand = "0.10.5"
 ratatui = "0.30"
+rpassword = "8.0.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "local-offset", "serde-well-known"] }
+toml = "1.2.3"
 unicode-width = "0.2"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+x509-parser = "0.18.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

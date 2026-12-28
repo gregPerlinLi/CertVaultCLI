@@ -1,10 +1,18 @@
+mod api;
 mod app;
+mod cli;
 mod color;
+mod config;
 mod demo;
+mod error;
+mod files;
+mod login;
 mod logo;
+mod seal;
 mod sky;
 mod theme;
 mod ui;
+mod x509;
 
 use std::io::{self, stdout};
 use std::time::Duration;
@@ -35,12 +43,20 @@ enum ColorArg {
     None,
 }
 
-/// CertVault in the terminal (interface prototype with fictional data)
+/// CertVault in the terminal. Without a command, the interface opens (still a prototype with fictional data)
 #[derive(Parser)]
 #[command(name = "cvcli", version)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<cli::Command>,
+    /// Name or address of the server, instead of the current one
+    #[arg(long, global = true)]
+    server: Option<String>,
+    /// Print JSON
+    #[arg(long, global = true)]
+    json: bool,
     /// Language, follows the system by default
-    #[arg(long, value_enum, env = "CVCLI_LANG")]
+    #[arg(long, global = true, value_enum, env = "CVCLI_LANG")]
     lang: Option<LangArg>,
     /// Color theme
     #[arg(long, value_enum, env = "CVCLI_THEME")]
@@ -70,13 +86,23 @@ fn system_mode() -> Mode {
     }
 }
 
-fn main() -> io::Result<()> {
+fn main() -> std::process::ExitCode {
     let args = Args::parse();
     let lang = match args.lang {
         Some(LangArg::En) => Lang::En,
         Some(LangArg::Zh) => Lang::Zh,
         None => system_lang(),
     };
+    if let Some(command) = args.command {
+        let context = cli::Context { lang, json: args.json, server: args.server };
+        return match cli::run(&context, command) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("✗ {e}");
+                std::process::ExitCode::from(e.kind as u8)
+            }
+        };
+    }
     let mode = match args.theme {
         Some(ThemeArg::Dark) => Mode::Dark,
         Some(ThemeArg::Light) => Mode::Light,
@@ -96,7 +122,13 @@ fn main() -> io::Result<()> {
     let result = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste).and_then(|()| run(&mut terminal, &mut app));
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
-    result
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("✗ {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
