@@ -120,13 +120,14 @@ pub fn print(text: &str) {
     let _ = std::io::stdout().write_all(text.as_bytes());
 }
 
-/// Columns as wide as needed. In a narrow terminal the `optional` ones are left out, in that order, and then the
-/// `name` column is cut.
+/// A table whose first row is the header, with lines in a terminal and as plain aligned text elsewhere. In a narrow
+/// terminal the `optional` columns are left out, in that order, and then the `name` column is cut.
 pub fn table(rows: &[Vec<Cell>], name: usize, optional: &[usize]) {
-    let limit = std::io::stdout().is_terminal().then(crossterm::terminal::size).and_then(|s| s.ok()).map(|s| s.0);
+    let limit = std::io::stdout().is_terminal().then(|| crossterm::terminal::size().map_or(80, |s| s.0));
     print(&layout(rows, name, optional, limit));
 }
 
+/// `limit`: width of the terminal, `None` for plain text
 fn layout(rows: &[Vec<Cell>], name: usize, optional: &[usize], limit: Option<u16>) -> String {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut widths: Vec<usize> =
@@ -134,8 +135,9 @@ fn layout(rows: &[Vec<Cell>], name: usize, optional: &[usize], limit: Option<u16
     let mut shown: Vec<usize> = (0..columns).collect();
     if let (Some(limit), true) = (limit, name < columns) {
         let limit = limit as usize;
+        // Every column has a space on both sides and a line, and there is one more line at the end
         let others = |shown: &[usize], widths: &[usize]| {
-            shown.iter().filter(|c| **c != name).map(|c| widths[*c] + 2).sum::<usize>()
+            4 + shown.iter().filter(|c| **c != name).map(|c| widths[*c] + 3).sum::<usize>()
         };
         for column in optional {
             if others(&shown, &widths) + widths[name].min(24) > limit {
@@ -144,17 +146,37 @@ fn layout(rows: &[Vec<Cell>], name: usize, optional: &[usize], limit: Option<u16
         }
         widths[name] = widths[name].min(limit.saturating_sub(others(&shown, &widths)).max(8));
     }
+    let framed = limit.is_some();
+    let rule = |left: &str, cross: &str, right: &str| {
+        let parts: Vec<String> = shown.iter().map(|c| "─".repeat(widths[*c] + 2)).collect();
+        out(Tone::Faint, &format!("{left}{}{right}", parts.join(cross))) + "\n"
+    };
+    let bar = out(Tone::Faint, "│");
     let mut text = String::new();
-    for row in rows {
-        let mut space = 0;
-        for &c in shown.iter().filter(|c| **c < row.len()) {
-            let cell = &row[c];
-            let content = fit(&cell.text, widths[c] as u16);
-            text.push_str(&" ".repeat(space));
-            text.push_str(&out(cell.tone, &content));
-            space = widths[c] - content.width() + 2;
+    if framed {
+        text.push_str(&rule("╭", "┬", "╮"));
+    }
+    for (n, row) in rows.iter().enumerate() {
+        let cells: Vec<String> = shown
+            .iter()
+            .map(|&c| {
+                let (tone, content) = row.get(c).map_or((Tone::Plain, ""), |cell| (cell.tone, &cell.text));
+                let content = fit(content, widths[c] as u16);
+                out(tone, &content) + &" ".repeat(widths[c] - content.width())
+            })
+            .collect();
+        if framed {
+            text.push_str(&format!("{bar} {} {bar}\n", cells.join(&format!(" {bar} "))));
+        } else {
+            text.push_str(cells.join("  ").trim_end());
+            text.push('\n');
         }
-        text.push('\n');
+        if framed && n == 0 {
+            text.push_str(&rule("├", "┼", "┤"));
+        }
+    }
+    if framed {
+        text.push_str(&rule("╰", "┴", "╯"));
     }
     text
 }
@@ -222,11 +244,13 @@ mod tests {
         let row = |cells: &[&str]| cells.iter().map(|c| cell(Tone::Plain, *c)).collect::<Vec<_>>();
         let small = [row(&["a", "证书", "x"]), row(&["bb", "n", "y"])];
         assert_eq!(layout(&small, 1, &[], None), "a   证书  x\nbb  n     y\n");
+        let framed = "╭────┬──────┬───╮\n│ a  │ 证书 │ x │\n├────┼──────┼───┤\n│ bb │ n    │ y │\n╰────┴──────┴───╯\n";
+        assert_eq!(layout(&small, 1, &[], Some(80)), framed);
         let wide = [row(&["12345678", &"n".repeat(30), "EC P-256", "valid"])];
         assert!(layout(&wide, 1, &[2, 0], Some(80)).contains("EC P-256"));
         for limit in 20..80 {
             let text = layout(&wide, 1, &[2, 0], Some(limit));
-            assert!(text.trim_end().width() <= limit as usize && text.contains("valid"), "{limit}: {text}");
+            assert!(text.lines().all(|l| l.width() <= limit as usize) && text.contains("valid"), "{limit}: {text}");
         }
     }
 

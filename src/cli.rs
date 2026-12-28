@@ -559,18 +559,16 @@ fn servers(ctx: &Context, command: ServerCommand) -> Result<()> {
                 .collect::<Vec<_>>()
         )),
         ServerCommand::List => {
-            let rows: Vec<_> = config
-                .servers
-                .iter()
-                .map(|(n, s)| {
-                    let current = config.current.as_deref() == Some(n);
-                    let (mark, tone) = if current { ("●", Tone::Bold) } else { (" ", Tone::Plain) };
-                    vec![cell(Tone::Good, mark), cell(tone, n), cell(Tone::Faint, &s.url)]
-                })
-                .collect();
-            style::table(&rows, 1, &[]);
-            if rows.is_empty() {
+            let mut rows = vec![head(&["", ctx.t("NAME", "名称"), ctx.t("ADDRESS", "地址")])];
+            rows.extend(config.servers.iter().map(|(n, s)| {
+                let current = config.current.as_deref() == Some(n);
+                let (mark, tone) = if current { ("●", Tone::Bold) } else { (" ", Tone::Plain) };
+                vec![cell(Tone::Good, mark), cell(tone, n), cell(Tone::Faint, &s.url)]
+            }));
+            if config.servers.is_empty() {
                 style::tip(&tr!("No server yet: `cvcli login <address>`", "还没有服务器：`cvcli login <服务器地址>`"));
+            } else {
+                style::table(&rows, 1, &[]);
             }
         }
         ServerCommand::Use { name } => {
@@ -693,6 +691,7 @@ fn certs(ctx: &Context, command: CertCommand) -> Result<()> {
                 ctx.t("KEY", "密钥"),
                 ctx.t("STATUS", "状态"),
                 ctx.t("EXPIRES", "到期"),
+                ctx.t("LEFT", "剩余"),
             ])];
             rows.extend(certs.iter().map(|c| {
                 let state = state(c);
@@ -1216,6 +1215,7 @@ fn cas(ctx: &Context, command: CaCommand) -> Result<()> {
                 ctx.t("KEY", "密钥"),
                 ctx.t("STATUS", "状态"),
                 ctx.t("EXPIRES", "到期"),
+                ctx.t("LEFT", "剩余"),
             ])];
             rows.extend(all.iter().map(|c| {
                 let (tone, name) = state(c);
@@ -1279,20 +1279,28 @@ fn audit(ctx: &Context, limit: u32) -> Result<()> {
         ctx.print(&json!(entries));
         return Ok(());
     }
-    let rows: Vec<_> = entries
-        .iter()
-        .map(|e| {
-            let at = e.time.to_offset(time::UtcOffset::current_local_offset().unwrap_or(e.time.offset()));
-            let (tone, mark) = if e.success { (Tone::Good, "✓") } else { (Tone::Bad, "✗") };
-            vec![
-                cell(Tone::Faint, format!("{} {:02}:{:02}", ctx.date(e.time), at.hour(), at.minute())),
-                cell(tone, mark),
-                cell(Tone::Bold, actions::name(&e.action)),
-                cell(Tone::Plain, e.target_name.clone().or(e.target_id.clone()).unwrap_or_default()),
-                cell(Tone::Faint, e.client.clone().unwrap_or_default()),
-            ]
-        })
-        .collect();
+    if entries.is_empty() {
+        eprintln!("{}", ctx.t("No operations yet", "还没有操作记录"));
+        return Ok(());
+    }
+    let mut rows = vec![head(&[
+        ctx.t("TIME", "时间"),
+        "",
+        ctx.t("OPERATION", "操作"),
+        ctx.t("TARGET", "对象"),
+        ctx.t("CLIENT", "客户端"),
+    ])];
+    rows.extend(entries.iter().map(|e| {
+        let at = e.time.to_offset(time::UtcOffset::current_local_offset().unwrap_or(e.time.offset()));
+        let (tone, mark) = if e.success { (Tone::Good, "✓") } else { (Tone::Bad, "✗") };
+        vec![
+            cell(Tone::Faint, format!("{} {:02}:{:02}", ctx.date(e.time), at.hour(), at.minute())),
+            cell(tone, mark),
+            cell(Tone::Bold, actions::name(&e.action)),
+            cell(Tone::Plain, e.target_name.clone().or(e.target_id.clone()).unwrap_or_default()),
+            cell(Tone::Faint, e.client.clone().unwrap_or_default()),
+        ]
+    }));
     style::table(&rows, 3, &[4, 0]);
     Ok(())
 }
