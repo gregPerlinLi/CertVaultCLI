@@ -1,0 +1,106 @@
+mod app;
+mod demo;
+mod logo;
+mod sky;
+mod theme;
+mod ui;
+
+use std::io::{self, stdout};
+use std::time::Duration;
+
+use app::{App, Lang};
+use clap::{Parser, ValueEnum};
+use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture};
+use crossterm::execute;
+use theme::{Depth, Mode, Theme};
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LangArg {
+    En,
+    Zh,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ThemeArg {
+    Dark,
+    Light,
+}
+
+/// CertVault in the terminal (interface prototype with fictional data)
+#[derive(Parser)]
+#[command(name = "cvcli", version)]
+struct Args {
+    /// Language, follows the system by default
+    #[arg(long, value_enum, env = "CVCLI_LANG")]
+    lang: Option<LangArg>,
+    /// Color theme
+    #[arg(long, value_enum, env = "CVCLI_THEME")]
+    theme: Option<ThemeArg>,
+    /// Show everything without animations
+    #[arg(long, env = "CVCLI_REDUCED_MOTION")]
+    reduced_motion: bool,
+}
+
+fn system_lang() -> Lang {
+    let value = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.is_empty())
+        .unwrap_or_default();
+    if value.starts_with("zh") { Lang::Zh } else { Lang::En }
+}
+
+fn system_mode() -> Mode {
+    let background = std::env::var("COLORFGBG").ok().and_then(|v| v.rsplit(';').next()?.parse::<u8>().ok());
+    match background {
+        Some(7 | 9..=15) => Mode::Light,
+        _ => Mode::Dark,
+    }
+}
+
+fn color_depth() -> Depth {
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return Depth::Mono;
+    }
+    match std::env::var("COLORTERM").as_deref() {
+        Ok("truecolor" | "24bit") => Depth::TrueColor,
+        _ => Depth::Ansi256,
+    }
+}
+
+fn main() -> io::Result<()> {
+    let args = Args::parse();
+    let lang = match args.lang {
+        Some(LangArg::En) => Lang::En,
+        Some(LangArg::Zh) => Lang::Zh,
+        None => system_lang(),
+    };
+    let mode = match args.theme {
+        Some(ThemeArg::Dark) => Mode::Dark,
+        Some(ThemeArg::Light) => Mode::Light,
+        None => system_mode(),
+    };
+    let mut app = App::new(lang, Theme::new(mode, color_depth()), args.reduced_motion);
+
+    // Also restores the terminal after a panic
+    let mut terminal = ratatui::init();
+    let result = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste).and_then(|()| run(&mut terminal, &mut app));
+    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+    ratatui::restore();
+    result
+}
+
+fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
+    while !app.quit {
+        app.tick();
+        terminal.draw(|frame| ui::draw(frame, app))?;
+        if event::poll(app.frame_time())? {
+            app.handle(event::read()?);
+            // Mouse movement arrives in bursts: take all of it before drawing again
+            while !app.quit && event::poll(Duration::ZERO)? {
+                app.handle(event::read()?);
+            }
+        }
+    }
+    Ok(())
+}
