@@ -1,5 +1,18 @@
 # Changelog
 
+## 4.0.0-beta.3
+
+**Changed**
+
+- Issuing and renewing take any number of days in the interface, with 30, 90 and 365 as suggestions; for CAs too
+- Alternative names have a line each, with a type that is checked; pasting a list makes a line for every name. Directory names are possible now
+- Usernames and roles have the colors of the web UI: blue for admins, red for superadmins
+
+**Fixed**
+
+- A pasted certificate or private key was taken for a path, and shown, when the terminal sent it as keys, in one line, or without its first and last line
+- Short IPv6 addresses such as `::1` were refused by the server
+
 ## 4.0.0-beta.2
 
 - GitLab builds, tests and publishes the packages for all platforms itself; before, it copied them from GitHub

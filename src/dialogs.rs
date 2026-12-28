@@ -137,7 +137,9 @@ fn form(p: &mut Painter, area: Rect, app: &App, f: &Form, lift: u16) {
     let th = p.th;
     let width = 92.min(area.width - 2);
     let inside = width - 4;
-    let shown: Vec<usize> = (0..f.fields.len()).filter(|&n| f.shown(n)).collect();
+    // The value of a name is on the line of its type
+    let shown: Vec<usize> = (0..f.fields.len()).filter(|&n| f.shown(n) && f.fields[n].id != Id::NameValue).collect();
+    let line = |n: usize| if f.fields.get(n).is_some_and(|x| x.id == Id::NameValue) { n - 1 } else { n };
     let note = wrap(&f.note, inside);
     let error = f.error.as_ref().map_or(Vec::new(), |e| error_lines(e, inside));
     let extra = |lines: usize| if lines > 0 { lines as u16 + 1 } else { 0 };
@@ -169,10 +171,15 @@ fn form(p: &mut Painter, area: Rect, app: &App, f: &Form, lift: u16) {
     y += u16::from(!note.is_empty());
     let bottom = r.bottom().saturating_sub(2 + extra(error.len()));
     let rows = (bottom.saturating_sub(y) / gap).max(1) as usize;
-    let at = shown.iter().position(|&n| n == f.focus).unwrap_or(shown.len().saturating_sub(1));
+    let at = shown.iter().position(|&n| n == line(f.focus)).unwrap_or(shown.len().saturating_sub(1));
     let start = if f.focus >= f.fields.len() { shown.len().saturating_sub(rows) } else { first(at, shown.len(), rows) };
     for &n in shown.iter().skip(start).take(rows) {
-        field(p, Rect::new(r.x, y, r.width, 1), &f.fields[n], n, f.focus == n);
+        let place = Rect::new(r.x, y, r.width, 1);
+        if f.fields[n].id == Id::NameType {
+            name(p, place, f, n);
+        } else {
+            field(p, place, &f.fields[n], n, f.focus == n);
+        }
         y += gap;
     }
     if start + rows < shown.len() {
@@ -190,6 +197,13 @@ fn form(p: &mut Painter, area: Rect, app: &App, f: &Form, lift: u16) {
     p.pill(x, y, &f.submit, color, true, f.focus >= f.fields.len(), Action::Submit);
     let hint = match f.fields.get(f.focus).map(|f| &f.input) {
         Some(Input::Choice { .. }) => p.lang.t("←→ choose · Tab next · Esc cancel", "←→ 选择 · Tab 下一项 · Esc 取消"),
+        Some(Input::Number { .. }) => {
+            p.lang.t("Type the days, or ←→ · Tab next · Esc cancel", "直接输入天数，或按 ←→ · Tab 下一项 · Esc 取消")
+        }
+        Some(Input::Button) => p.lang.t("Enter add · Tab next · Esc cancel", "Enter 添加 · Tab 下一项 · Esc 取消"),
+        Some(_) if f.fields[f.focus].id == Id::NameValue => {
+            p.lang.t("Tab next · Ctrl+D remove · Esc cancel", "Tab 下一项 · Ctrl+D 删除此名称 · Esc 取消")
+        }
         Some(Input::Path { .. }) => {
             p.lang.t("Ctrl+O browse · Tab next · Esc cancel", "Ctrl+O 浏览 · Tab 下一项 · Esc 取消")
         }
@@ -205,6 +219,16 @@ fn field(p: &mut Painter, r: Rect, f: &Field, n: usize, focused: bool) {
     let label = if f.required { format!("{} *", f.label) } else { f.label.clone() };
     p.text(r.x, y, LABEL - 1, &label, if focused { th.accent } else { th.ink_muted });
     let (x, w) = (r.x + LABEL, r.width - LABEL);
+    match &f.input {
+        Input::Number { presets, .. } => return number(p, Rect::new(x, y, w, 1), f, presets, n, focused),
+        Input::Button => {
+            let used = p.button(x, y, p.lang.t("+ Add a name", "+ 添加名称"), false, focused, Action::AddName);
+            let note = p.lang.t("The name above is always included", "上面的名称会自动包含");
+            p.text(x + used + 2, y, w.saturating_sub(used + 2), note, th.ink_faint);
+            return;
+        }
+        _ => {}
+    }
     let Input::Choice { options, chosen } = &f.input else {
         let browse = matches!(f.input, Input::Path { .. });
         let w = if browse { w - 4 } else { w };
@@ -238,13 +262,68 @@ fn field(p: &mut Painter, r: Rect, f: &Field, n: usize, focused: bool) {
     p.text(at, y, 9, &format!("{}/{len}", chosen + 1), th.ink_faint);
 }
 
+/// Days with suggestions and the date they lead to
+fn number(p: &mut Painter, r: Rect, f: &Field, presets: &[u32], n: usize, focused: bool) {
+    let th = p.th;
+    if focused {
+        p.text(r.x - 2, r.y, 1, "›", th.accent);
+    }
+    text_field(p, Rect::new(r.x, r.y, 8, 1), f, n, focused);
+    let mut x = r.x + 9;
+    x += p.text(x, r.y, 5, p.lang.t("days", "天"), th.ink_muted) + 2;
+    let days: Option<u32> = f.text.parse().ok();
+    for &preset in presets {
+        let label = preset.to_string();
+        if x + cells(&label) + 2 > r.right() {
+            return;
+        }
+        x += p.button(x, r.y, &label, days == Some(preset), false, Action::Choose(n, preset as usize)) + 1;
+    }
+    if let Some(days) = days.filter(|d| (1..=36500).contains(d)) {
+        let date = crate::cli::date(OffsetDateTime::now_utc() + time::Duration::days(days.into()));
+        let text = tr!("until {date}", "至 {date}");
+        if x + 1 + cells(&text) <= r.right() {
+            p.text(x + 1, r.y, cells(&text), &text, th.ink_faint);
+        }
+    }
+}
+
+/// Type, value and a button to remove the name; `n` is its type
+fn name(p: &mut Painter, r: Rect, form: &Form, n: usize) {
+    let th = p.th;
+    let (kind, value) = (&form.fields[n], &form.fields[n + 1]);
+    let (on_type, on_value) = (form.focus == n, form.focus == n + 1);
+    p.text(r.x, r.y, LABEL - 1, &kind.label, if on_type || on_value { th.accent } else { th.ink_muted });
+    let x = r.x + LABEL;
+    let Input::Choice { options, chosen } = &kind.input else { return };
+    if on_type {
+        p.text(x - 2, r.y, 1, "›", th.accent);
+    }
+    let width = options.iter().map(|o| cells(o)).max().unwrap_or(0);
+    let label = format!("{}{} ▾", options[*chosen], " ".repeat((width - cells(&options[*chosen])) as usize));
+    let used = p.button(x, r.y, &label, false, on_type, Action::Choose(n, (chosen + 1) % options.len()));
+    let field = Rect::new(x + used + 1, r.y, r.width.saturating_sub(LABEL + used + 5), 1);
+    text_field(p, field, value, n + 1, on_value);
+    // Not while it is typed
+    if !on_value && form.wrong_name(n + 1) {
+        p.fill(field, th.well);
+        p.text(field.x + 1, r.y, field.width - 2, &format!("✗ {}", value.text), th.danger);
+    }
+    p.pill(field.right() + 1, r.y, "×", th.danger, false, false, Action::RemoveName(n));
+}
+
 fn text_field(p: &mut Painter, r: Rect, f: &Field, n: usize, focused: bool) {
     let th = p.th;
     p.fill(r, if focused { th.accent_soft } else { th.well });
     p.click(r, Action::Field(n));
     if let Some(content) = &f.pasted {
         let lines = content.lines().count();
-        p.text(r.x + 1, r.y, r.width - 2, &tr!("✓ {lines} lines pasted", "✓ 已粘贴 {lines} 行"), th.success);
+        if f.incomplete() {
+            let text = tr!("{lines} lines, the end is missing", "已粘贴 {lines} 行，内容不完整");
+            p.text(r.x + 1, r.y, r.width - 2, &text, th.warn);
+        } else {
+            p.text(r.x + 1, r.y, r.width - 2, &tr!("✓ {lines} lines pasted", "✓ 已粘贴 {lines} 行"), th.success);
+        }
         return;
     }
     let secret = matches!(f.input, Input::Text { secret: true });
@@ -403,8 +482,12 @@ fn users(p: &mut Painter, area: Rect, app: &App, u: &Users, lift: u16) {
                 p.row_background(row, i == u.selected);
                 let (mark, color) = if *bound { ("●", th.success) } else { ("○", th.ink_faint) };
                 p.text(r.x, y, 1, mark, color);
-                p.bold(r.x + 3, y, 18, &user.username, th.ink);
+                p.bold(r.x + 3, y, 18, &user.username, p.role_color(user.role).unwrap_or(th.ink));
                 p.text(r.x + 22, y, 22, user.display_name.as_deref().unwrap_or(""), th.ink_muted);
+                if r.width >= 68 {
+                    let color = p.role_color(user.role).unwrap_or(th.ink_muted);
+                    p.text(r.x + 46, y, 12, app.ctx.role(user.role), color);
+                }
                 let state = if *bound { p.lang.t("bound", "已绑定") } else { p.lang.t("not bound", "未绑定") };
                 p.right(r.right(), y, state, color);
                 p.click(row, Action::User(i));

@@ -24,7 +24,10 @@ pub enum Id {
     Method,
     Token,
     Name,
-    Names,
+    /// Type and value of an alternative name; the two follow each other and share a line
+    NameType,
+    NameValue,
+    AddName,
     Ca,
     Key,
     Days,
@@ -79,9 +82,22 @@ pub enum Task {
 
 #[derive(Clone, Debug)]
 pub enum Input {
-    Text { secret: bool },
-    Path { directory: bool },
-    Choice { options: Vec<String>, chosen: usize },
+    Text {
+        secret: bool,
+    },
+    Path {
+        directory: bool,
+    },
+    Choice {
+        options: Vec<String>,
+        chosen: usize,
+    },
+    /// Days, typed or taken from the suggestions
+    Number {
+        presets: Vec<u32>,
+        max: u32,
+    },
+    Button,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +112,8 @@ pub struct Field {
     /// Content of a file that was pasted instead of its path
     pub pasted: Option<String>,
     pub required: bool,
+    /// The next digit replaces the number
+    fresh: bool,
     /// Shown only while these fields have one of these choices
     when: Vec<(Id, Vec<usize>)>,
 }
@@ -185,8 +203,11 @@ const FORMATS: [(Format, &str); 9] = [
     (Format::P7b, "P7B"),
     (Format::Apple, "Apple"),
 ];
-const VALIDITY: [u32; 4] = [30, 90, 180, 365];
-const YEARS: [u32; 5] = [1, 2, 5, 10, 20];
+/// Suggestions and limits of the web UI, in days
+const VALIDITY: [u32; 3] = [30, 90, 365];
+const MOST: u32 = 365;
+const CA_VALIDITY: [u32; 3] = [365, 1825, 3650];
+const CA_MOST: u32 = 7300;
 const REASONS: [u8; 5] = [0, 1, 3, 4, 5];
 const CA_REASONS: [u8; 6] = [0, 1, 2, 3, 4, 5];
 const ROOT_KEYS: [(&str, ca::Algorithm, u32); 5] = [
@@ -207,6 +228,7 @@ fn field(id: Id, label: String, hint: impl Into<String>, input: Input) -> Field 
         cursor: 0,
         pasted: None,
         required: false,
+        fresh: true,
         when: Vec::new(),
     }
 }
@@ -229,6 +251,87 @@ fn directory(label: String, hint: String) -> Field {
 
 fn choice(id: Id, label: String, options: Vec<String>) -> Field {
     field(id, label, "", Input::Choice { options, chosen: 0 })
+}
+
+fn validity(presets: &[u32], max: u32, days: i64) -> Field {
+    let input = Input::Number { presets: presets.to_vec(), max };
+    let days = days.clamp(1, i64::from(max));
+    field(Id::Days, tr!("Validity", "有效期"), "", input).with(&days.to_string()).required()
+}
+
+/// Kinds of alternative names, with an example. EDI party names are left out: the server writes them in a way that makes
+/// all names of the certificate unreadable.
+const DNS: usize = 0;
+const IP: usize = 1;
+const URI: usize = 2;
+const EMAIL: usize = 3;
+const DIRECTORY: usize = 4;
+const NAME_EXAMPLES: [&str; 5] =
+    ["www.example.com", "10.0.0.1", "https://example.com", "admin@example.com", "CN=Example,O=Example Org,C=CN"];
+
+pub fn name_types() -> Vec<String> {
+    vec![
+        tr!("DNS name", "DNS 域名"),
+        tr!("IP address", "IP 地址"),
+        "URI".into(),
+        tr!("Email", "邮箱"),
+        tr!("Directory name", "目录名"),
+    ]
+}
+
+/// The kind a name looks like
+fn name_type(value: &str) -> usize {
+    match value {
+        v if v.parse::<std::net::IpAddr>().is_ok() => IP,
+        v if v.contains("://") => URI,
+        v if v.contains('@') => EMAIL,
+        _ => DNS,
+    }
+}
+
+fn name_fits(kind: usize, value: &str) -> bool {
+    let pair = |p: &str| p.split_once('=').is_some_and(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty());
+    match kind {
+        DNS => {
+            let name = value.strip_prefix("*.").unwrap_or(value);
+            let part = |p: &str| {
+                let inside = p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+                !p.is_empty() && p.len() <= 63 && inside && !p.starts_with('-') && !p.ends_with('-')
+            };
+            name_type(value) == DNS && name.split('.').all(part)
+        }
+        IP => name_type(value) == IP,
+        URI => {
+            let rest = value.strip_prefix("https://").or_else(|| value.strip_prefix("http://"));
+            rest.is_some_and(|r| !r.is_empty() && !r.contains(char::is_whitespace))
+        }
+        EMAIL => {
+            let sides = value.split_once('@').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@'));
+            sides && name_type(value) == EMAIL && !value.contains(char::is_whitespace)
+        }
+        _ => value.split(',').all(pair),
+    }
+}
+
+/// The Base64 of a certificate or key without the lines around it. It must never be taken for a path, because then it
+/// would be shown.
+fn is_bare(text: &str) -> bool {
+    let body = |c: char| c.is_ascii_alphanumeric() || "+/=".contains(c) || c.is_whitespace();
+    text.len() >= 60 && ["MI", "MC", "MF", "MG", "MH"].iter().any(|m| text.starts_with(m)) && text.chars().all(body)
+}
+
+pub fn is_content(text: &str) -> bool {
+    let text = text.trim_start();
+    text.contains("-----BEGIN ") || is_bare(text)
+}
+
+/// Whether pasted content has its end
+fn is_complete(text: &str) -> bool {
+    if !text.contains("-----BEGIN ") {
+        return bundle::from_base64(text).is_some();
+    }
+    let ends = text.rsplit("-----END ").next().is_some_and(|rest| rest.contains("-----"));
+    text.matches("-----BEGIN ").count() == text.matches("-----END ").count() && ends
 }
 
 fn yes_no() -> Vec<String> {
@@ -304,13 +407,62 @@ impl Field {
         self.text.char_indices().nth(cursor).map_or(self.text.len(), |c| c.0)
     }
 
-    pub fn insert(&mut self, c: char) {
-        if matches!(self.input, Input::Choice { .. }) || c.is_control() {
+    /// `more`: right after the character before, so it was pasted and not typed
+    pub fn insert(&mut self, c: char, more: bool) {
+        if matches!(self.input, Input::Choice { .. } | Input::Button) || c.is_control() {
             return;
         }
-        self.pasted = None;
+        if let Input::Number { .. } = self.input {
+            if !c.is_ascii_digit() {
+                return;
+            }
+            if std::mem::take(&mut self.fresh) {
+                self.set("");
+                self.fresh = false;
+            }
+            if self.text.len() >= 5 {
+                return;
+            }
+        }
+        if let Some(content) = &mut self.pasted {
+            if more || !is_complete(content) {
+                content.push(c);
+                return;
+            }
+            self.pasted = None;
+        }
         self.text.insert(self.at(self.cursor), c);
         self.cursor += 1;
+        // Not every terminal marks what is pasted, so the content of a file can arrive as if it was typed
+        if self.takes_content() && is_content(&self.text) {
+            self.pasted = Some(std::mem::take(&mut self.text));
+            self.cursor = 0;
+        }
+    }
+
+    /// A line break inside of pasted content; `false` when it is none
+    pub fn line_break(&mut self, more: bool) -> bool {
+        match &mut self.pasted {
+            Some(content) if more || !is_complete(content) => {
+                content.push('\n');
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A file that is read, whose content can be given instead
+    pub fn takes_content(&self) -> bool {
+        self.id != Id::Directory && matches!(self.input, Input::Path { directory: false })
+    }
+
+    /// Whether pasted content still lacks its end
+    pub fn incomplete(&self) -> bool {
+        self.pasted.as_ref().is_some_and(|p| !is_complete(p))
+    }
+
+    pub fn refresh(&mut self) {
+        self.fresh = true;
     }
 
     /// The character before the cursor, or the one on it
@@ -318,6 +470,7 @@ impl Field {
         if self.pasted.take().is_some() || (before && self.cursor == 0) {
             return;
         }
+        self.fresh = false;
         self.cursor -= usize::from(before);
         let at = self.at(self.cursor);
         if at < self.text.len() {
@@ -331,6 +484,15 @@ impl Field {
             Input::Choice { options, chosen } => {
                 *chosen = (*chosen as isize + by).rem_euclid(options.len().max(1) as isize) as usize;
             }
+            Input::Number { presets, .. } => {
+                let now = self.text.parse().unwrap_or(0);
+                let next =
+                    if by > 0 { presets.iter().find(|p| **p > now) } else { presets.iter().rev().find(|p| **p < now) };
+                if let Some(next) = next.map(u32::to_string) {
+                    self.set(&next);
+                    self.fresh = true;
+                }
+            }
             _ => self.cursor = self.cursor.saturating_add_signed(by).min(self.text.chars().count()),
         }
     }
@@ -338,6 +500,7 @@ impl Field {
     fn is_empty(&self) -> bool {
         match &self.input {
             Input::Choice { options, .. } => options.is_empty(),
+            Input::Button => false,
             _ => self.text.trim().is_empty() && self.pasted.is_none(),
         }
     }
@@ -424,14 +587,6 @@ fn key_sizes(family: &str) -> &'static [(&'static str, u32)] {
     }
 }
 
-fn days(list: &[u32]) -> Vec<String> {
-    list.iter().map(|d| tr!("{d} days", "{d} 天")).collect()
-}
-
-fn years() -> Vec<String> {
-    YEARS.iter().map(|y| tr!("{y} y", "{y} 年")).collect()
-}
-
 /// A directory name from the name of a certificate
 fn folder(name: &str) -> String {
     let safe = |c: char| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' };
@@ -493,10 +648,10 @@ impl Form {
             tr!("Issue", "签发"),
             vec![
                 text(Id::Name, tr!("Name", "名称"), "app.example.com").required(),
-                text(Id::Names, tr!("Other names", "备用名称"), "www.example.com, 10.0.0.1"),
                 choice(Id::Ca, tr!("Issuer", "签发 CA"), names).required(),
                 choice(Id::Key, tr!("Key", "密钥算法"), Vec::new()),
-                choice(Id::Days, tr!("Validity", "有效期"), days(&VALIDITY)).chosen(3),
+                validity(&VALIDITY, MOST, 365),
+                field(Id::AddName, tr!("Other names", "备用名称"), "", Input::Button),
                 text(Id::Comment, tr!("Comment", "备注"), tr!("The name by default", "默认与名称相同")),
                 directory(
                     tr!("Save to", "保存到"),
@@ -510,14 +665,12 @@ impl Form {
 
     pub fn renew(cert: &Cert) -> Self {
         let (name, until) = (&cert.name, &cert.until);
-        let near = |v: &u32| (i64::from(*v) - cert.validity).abs();
-        let same = (0..VALIDITY.len()).min_by_key(|&i| near(&VALIDITY[i])).unwrap_or(3);
         Self::new(
             Task::Renew(cert.uuid.clone()),
             tr!("Renew {name}", "续期 {name}"),
             tr!("Renew", "续期"),
             vec![
-                choice(Id::Days, tr!("Validity", "有效期"), days(&VALIDITY)).chosen(same),
+                validity(&VALIDITY, MOST, cert.validity),
                 choice(Id::AlsoRevoke, tr!("Revoke old", "吊销旧版本"), yes_no()),
             ],
         )
@@ -599,7 +752,7 @@ impl Form {
                 text(Id::Name, tr!("Name", "名称"), "Example Issuing CA").required(),
                 choice(Id::Ca, tr!("Signed by", "上级 CA"), signers),
                 choice(Id::Key, tr!("Key", "密钥算法"), Vec::new()),
-                choice(Id::Days, tr!("Validity", "有效期"), years()).chosen(2),
+                validity(&CA_VALIDITY, CA_MOST, 1825),
                 choice(Id::AllowSub, tr!("Sub-CAs", "允许子 CA"), yes_no()).when(Id::Ca, &below),
                 text(Id::Comment, tr!("Comment", "备注"), tr!("The name by default", "默认与名称相同")),
                 subject(Id::Country, tr!("Country", "国家代码")),
@@ -637,7 +790,7 @@ impl Form {
 
     pub fn ca_renew(ca: &Ca) -> Self {
         let (name, until) = (&ca.name, &ca.until);
-        let validity = choice(Id::Days, tr!("Validity", "有效期"), years()).chosen(2);
+        let validity = validity(&CA_VALIDITY, CA_MOST, ca.validity);
         Self::new(
             Task::CaRenew(ca.uuid.clone()),
             tr!("Renew {name}", "续期 {name}"),
@@ -797,10 +950,127 @@ impl Form {
                 break;
             }
         }
+        self.current().into_iter().for_each(Field::refresh);
     }
 
-    /// The keys that are possible follow the CA
+    // ---- alternative names ----
+
+    fn is_name(&self, n: usize) -> bool {
+        self.fields.get(n).is_some_and(|f| matches!(f.id, Id::NameType | Id::NameValue))
+    }
+
+    /// Another line, of the type of the last one unless it is known, and with the cursor in it
+    pub fn add_name(&mut self, value: &str) {
+        let Some(at) = self.fields.iter().position(|f| f.id == Id::AddName) else { return };
+        let last = match self.fields[..at].iter().rfind(|f| f.id == Id::NameType).map(|f| &f.input) {
+            Some(Input::Choice { chosen, .. }) => *chosen,
+            _ => DNS,
+        };
+        let kind = if value.is_empty() { last } else { name_type(value) };
+        self.fields.insert(at, choice(Id::NameType, String::new(), name_types()).chosen(kind));
+        self.fields.insert(at + 1, text(Id::NameValue, String::new(), NAME_EXAMPLES[kind]).with(value));
+        self.focus = at + 1;
+        self.label_names();
+    }
+
+    /// `n`: its type or its value
+    pub fn remove_name(&mut self, n: usize) {
+        if !self.is_name(n) {
+            return;
+        }
+        let first = if self.fields[n].id == Id::NameType { n } else { n - 1 };
+        self.fields.drain(first..first + 2);
+        self.focus = self.fields.iter().position(|f| f.id == Id::AddName).unwrap_or(0);
+        self.label_names();
+    }
+
+    /// Several names at once, each on its own line; `false` when the focus is elsewhere
+    pub fn paste_names(&mut self, text: &str) -> bool {
+        let n = self.focus;
+        if self.fields.get(n).is_none_or(|f| f.id != Id::NameValue) || self.name_kind(n) == DIRECTORY {
+            return false;
+        }
+        let separators = |c: char| c.is_whitespace() || [',', '，', ';', '；', '、'].contains(&c);
+        let mut names = text.split(separators).filter(|s| !s.is_empty());
+        let empty = self.fields[n].is_empty();
+        let first = names.next().unwrap_or_default().to_string();
+        let more: Vec<String> = names.map(String::from).collect();
+        if !empty && more.is_empty() {
+            return false;
+        }
+        if empty {
+            self.fields[n].set(&first);
+            let kind = name_type(&first);
+            self.fields[n - 1] = self.fields[n - 1].clone().chosen(kind);
+        } else {
+            self.add_name(&first);
+        }
+        more.iter().for_each(|name| self.add_name(name));
+        true
+    }
+
+    /// Of the value at `n`
+    fn name_kind(&self, n: usize) -> usize {
+        match n.checked_sub(1).map(|t| &self.fields[t].input) {
+            Some(Input::Choice { chosen, .. }) => *chosen,
+            _ => DNS,
+        }
+    }
+
+    /// Whether the value at `n` is not of its type
+    pub fn wrong_name(&self, n: usize) -> bool {
+        let f = &self.fields[n];
+        f.id == Id::NameValue && !f.is_empty() && !name_fits(self.name_kind(n), f.text.trim())
+    }
+
+    fn label_names(&mut self) {
+        let label = tr!("Other names", "备用名称");
+        let mut first = true;
+        for f in self.fields.iter_mut().filter(|f| matches!(f.id, Id::NameType | Id::AddName)) {
+            f.label = if std::mem::take(&mut first) { label.clone() } else { String::new() };
+        }
+    }
+
+    fn names(&mut self) -> Result<Vec<String>> {
+        let types = name_types();
+        let mut all = Vec::new();
+        for n in 0..self.fields.len() {
+            let value = self.fields[n].text.trim().to_string();
+            if self.fields[n].id != Id::NameValue || value.is_empty() {
+                continue;
+            }
+            let kind = self.name_kind(n);
+            if self.wrong_name(n) {
+                self.focus = n;
+                let kind = &types[kind];
+                return Err(Error::new(Kind::Usage, tr!("Not a valid {kind}: {value}", "{kind}格式不正确：{value}")));
+            }
+            all.push(if kind == DIRECTORY { format!("{}{value}", cli::DIRECTORY_NAME) } else { value });
+        }
+        Ok(all)
+    }
+
+    /// The days that were typed; nothing for dialogs that do not ask
+    fn days(&mut self) -> Result<u32> {
+        let Some(n) = self.fields.iter().position(|f| f.id == Id::Days) else { return Ok(0) };
+        let Input::Number { max, .. } = self.fields[n].input else { return Ok(0) };
+        match self.fields[n].text.parse() {
+            Ok(days) if (1..=max).contains(&days) => Ok(days),
+            _ => {
+                self.focus = n;
+                self.fields[n].refresh();
+                Err(Error::new(Kind::Usage, tr!("The validity must be 1 to {max} days", "有效期必须为 1 到 {max} 天")))
+            }
+        }
+    }
+
+    /// The keys that are possible follow the CA, the example of a name its type
     pub fn changed(&mut self, cas: &[Ca]) {
+        for n in 0..self.fields.len() {
+            if self.fields[n].id == Id::NameValue {
+                self.fields[n].hint = NAME_EXAMPLES[self.name_kind(n)].into();
+            }
+        }
         let chosen = self.choice(Id::Ca);
         let options: Vec<String> = match self.task {
             Task::Issue => {
@@ -840,7 +1110,11 @@ impl Form {
     fn source(&self, id: Id) -> Option<Source> {
         let f = self.get(id).filter(|f| !f.is_empty())?;
         Some(match &f.pasted {
-            Some(content) => Source { name: f.label.clone(), content: Some(content.clone()), path: PathBuf::new() },
+            Some(content) => Source {
+                name: tr!("Pasted content", "粘贴的内容"),
+                content: Some(content.clone()),
+                path: PathBuf::new(),
+            },
             None => Source { name: f.text.trim().to_string(), content: None, path: expand(&f.text) },
         })
     }
@@ -880,10 +1154,8 @@ impl Form {
         let server =
             || client.clone().ok_or_else(|| Error::new(Kind::SignIn, tr!("You are not signed in", "你还没有登录")));
         let format = FORMATS[self.choice(Id::Format)].0;
-        let valid = VALIDITY.get(self.choice(Id::Days)).copied().unwrap_or(365);
-        let years = YEARS.get(self.choice(Id::Days)).copied().unwrap_or(1);
-        // Leap days included, so ten years do not end some days early
-        let ca_days = years * 365 + years / 4;
+        let days = self.days()?;
+        let names = self.names()?;
         let file_password = self.get(Id::FilePassword).map_or(String::new(), |f| f.text.clone());
         let yes = |id| self.choice(id) == 1;
         Ok(match self.task.clone() {
@@ -896,18 +1168,21 @@ impl Form {
                 let client = server()?;
                 let issuers = issuers(cas);
                 let ca = issuers.get(self.choice(Id::Ca)).ok_or_else(no_issuer)?;
+                if i64::from(days) > ca.days {
+                    let (name, until) = (&ca.name, &ca.until);
+                    return Err(Error::new(
+                        Kind::Usage,
+                        tr!("{name} itself is only valid until {until}", "{name} 本身的有效期只到 {until}"),
+                    )
+                    .hint(tr!("Choose a shorter validity", "请缩短有效期")));
+                }
                 let size = key_sizes(&ca.family).get(self.choice(Id::Key)).map(|k| k.1);
                 let uuid = ca.uuid.clone();
                 let args = Issue {
                     cn: self.value(Id::Name),
-                    san: self
-                        .value(Id::Names)
-                        .split([',', '，', ' ', ';'])
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect(),
+                    san: names,
                     ca: Some(uuid.clone()),
-                    days: valid,
+                    days,
                     key_size: size,
                     comment: Some(self.value(Id::Comment)).filter(|c| !c.is_empty()),
                     out: Some(self.value(Id::Directory)).filter(|d| !d.is_empty()).map(|d| expand(&d)),
@@ -921,7 +1196,7 @@ impl Form {
             Task::Renew(uuid) => {
                 let (client, revoke) = (server()?, yes(Id::AlsoRevoke));
                 Box::new(move |_| {
-                    let date = ctx.date(client.renew(&uuid, valid, revoke)?.not_after);
+                    let date = ctx.date(client.renew(&uuid, days, revoke)?.not_after);
                     Ok(Outcome::Changed(tr!("Renewed until {date}", "已续期至 {date}")))
                 })
             }
@@ -972,7 +1247,7 @@ impl Form {
                     allow_sub_ca: yes(Id::AllowSub),
                     algorithm,
                     key_size: Some(size),
-                    days: ca_days,
+                    days,
                     comment: optional(Id::Comment),
                     country: optional(Id::Country),
                     province: optional(Id::Province),
@@ -998,7 +1273,7 @@ impl Form {
             Task::CaRenew(uuid) => {
                 let client = server()?;
                 Box::new(move |_| {
-                    let date = ctx.date(client.renew_ca(&uuid, ca_days)?.not_after);
+                    let date = ctx.date(client.renew_ca(&uuid, days)?.not_after);
                     Ok(Outcome::Changed(tr!("Renewed until {date}", "已续期至 {date}")))
                 })
             }
@@ -1272,7 +1547,7 @@ mod tests {
     fn edits_in_the_middle() {
         let mut f = text(Id::Name, String::new(), "").with("名x");
         f.turn(-1);
-        f.insert('称');
+        f.insert('称', false);
         assert_eq!((f.text.as_str(), f.cursor), ("名称x", 2));
         f.erase(true);
         f.erase(false);
@@ -1280,6 +1555,53 @@ mod tests {
         f.erase(false);
         f.turn(5);
         assert_eq!((f.text.as_str(), f.cursor), ("名", 1));
+    }
+
+    #[test]
+    fn names_have_to_fit_their_type() {
+        for (kind, good, bad) in [
+            (DNS, ["a.example", "*.a.example", "localhost"], ["10.0.0.1", "a b", "https://a.example"]),
+            (IP, ["10.0.0.1", "::1", "2001:db8::1"], ["10.0.0.256", "a.example", "10.0.0"]),
+            (URI, ["https://a", "http://a/b", "https://a?b=c"], ["ftp://a", "https://", "a.example"]),
+            (EMAIL, ["a@b", "a.b@c.d", "a+b@c"], ["a", "@b", "a@b@c"]),
+            (DIRECTORY, ["CN=a", "CN=a,O=b", "CN=a, O=b c"], ["a", "CN=", "CN=a,b"]),
+        ] {
+            assert!(good.iter().all(|v| name_fits(kind, v)), "{good:?}");
+            assert!(!bad.iter().any(|v| name_fits(kind, v)), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn pasted_names_get_a_line_each() {
+        let data = crate::data::demo();
+        let mut f = Form::issue(&data.cas);
+        f.add_name("");
+        assert!(f.paste_names("a.example, 10.0.0.1\nme@a.example"));
+        assert_eq!(f.names().unwrap(), ["a.example", "10.0.0.1", "me@a.example"]);
+        assert_eq!(f.name_kind(f.focus), EMAIL);
+        f.remove_name(f.focus);
+        assert_eq!(f.names().unwrap().len(), 2);
+        f.add_name("");
+        assert_eq!(f.name_kind(f.focus), IP, "like the line before");
+        f.current().unwrap().set("nonsense");
+        let n = f.focus;
+        f.focus = 0;
+        assert!(f.names().is_err() && f.focus == n);
+    }
+
+    #[test]
+    fn any_number_of_days() {
+        let data = crate::data::demo();
+        let mut f = Form::renew(&data.certs[0]);
+        assert_eq!(f.days().unwrap(), 365);
+        "45x".chars().for_each(|c| f.current().unwrap().insert(c, false));
+        assert_eq!(f.days().unwrap(), 45, "typing replaces the number");
+        f.current().unwrap().turn(1);
+        assert_eq!(f.days().unwrap(), 90);
+        for bad in ["0", "366", ""] {
+            f.current().unwrap().set(bad);
+            assert!(f.days().is_err(), "{bad}");
+        }
     }
 
     #[test]

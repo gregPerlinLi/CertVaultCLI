@@ -119,22 +119,29 @@ pub fn pem(label: &str, data: &[u8]) -> String {
     format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", lines.join("\n"))
 }
 
-/// Label and content of the PEM blocks of a text
+/// Label and content of the PEM blocks of a text. The line breaks do not matter, they get lost when text is copied.
 pub fn blocks(text: &str) -> Vec<(String, Vec<u8>)> {
+    let text = text.replace("\\r", "").replace("\\n", "\n");
     let mut out = Vec::new();
-    let mut open: Option<(String, String)> = None;
-    for line in text.lines().map(str::trim) {
-        if let Some(label) = line.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")) {
-            open = Some((label.to_string(), String::new()));
-        } else if line.starts_with("-----END ") {
-            if let Some((label, body)) = open.take() {
-                out.extend(STANDARD.decode(body).ok().map(|d| (label, d)));
-            }
-        } else if let Some((_, body)) = &mut open {
-            body.push_str(line);
-        }
+    for part in text.split("-----BEGIN ").skip(1) {
+        let Some((label, rest)) = part.split_once("-----") else { continue };
+        let Some((body, _)) = rest.split_once("-----END ") else { continue };
+        // Headers, as old encrypted keys have them: known, but not readable
+        let content = if body.contains(':') {
+            Some(Vec::new())
+        } else {
+            STANDARD.decode(body.split_whitespace().collect::<String>()).ok()
+        };
+        out.extend(content.map(|c| (label.to_string(), c)));
     }
     out
+}
+
+/// The content of a PEM file without its first and last line, when it is complete
+pub fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let data = STANDARD.decode(text.split_whitespace().collect::<String>()).ok()?;
+    let whole = der::read(&data).is_some_and(|(item, rest)| item.tag == SEQUENCE && rest.is_empty());
+    whole.then_some(data)
 }
 
 /// Certificates in a PEM text
@@ -191,7 +198,9 @@ pub fn read(data: &[u8], password: &mut dyn FnMut() -> Result<String>) -> Result
         found = Bundle { certs: Vec::new(), key: Some(decrypt(data, &password()?)?), format: "DER" };
     }
     if found.certs.is_empty() && found.key.is_none() {
-        return Err(unreadable());
+        // Only the Base64 part of a PEM file
+        let inner = std::str::from_utf8(data).ok().and_then(from_base64);
+        return inner.map_or_else(|| Err(unreadable()), |i| read(&i, password));
     }
     let public = found.key.as_ref().and_then(|k| k.public.clone());
     found.certs = order(found.certs, public.as_deref());
@@ -280,6 +289,18 @@ mod tests {
     fn pem_survives_a_round_trip() {
         let data: Vec<u8> = (0..200).collect();
         assert_eq!(blocks(&format!("x\n{}\r\n", pem("THING", &data))), vec![("THING".to_string(), data)]);
+    }
+
+    #[test]
+    fn line_breaks_do_not_matter() {
+        let data: Vec<u8> = (0..200).collect();
+        let text = pem("THING", &data) + &pem("THING", &data);
+        for changed in
+            [text.replace('\n', " "), text.replace('\n', "\\n"), text.replace('\n', "\r"), text.replace('\n', "")]
+        {
+            assert_eq!(blocks(&changed), vec![("THING".to_string(), data.clone()); 2], "{changed}");
+        }
+        assert!(blocks("-----BEGIN THING-----\nAAAA").is_empty(), "no end");
     }
 
     #[test]

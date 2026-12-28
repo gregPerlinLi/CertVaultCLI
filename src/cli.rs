@@ -629,6 +629,15 @@ pub fn keep(
     Ok((name, profile, store))
 }
 
+/// As in the web UI: blue for admins and red for superadmins
+pub fn role_tone(role: u8) -> Tone {
+    match role {
+        1 => Tone::Faint,
+        2 => Tone::Accent,
+        _ => Tone::Bad,
+    }
+}
+
 fn status(ctx: &Context) -> Result<()> {
     let client = ctx.client()?;
     let profile = client.profile()?;
@@ -637,7 +646,7 @@ fn status(ctx: &Context) -> Result<()> {
         ctx.print(&json!({"url": client.url, "version": version, "username": profile.username, "role": profile.role}));
         return Ok(());
     }
-    let role = ctx.role(profile.role);
+    let (role, tone) = (ctx.role(profile.role), role_tone(profile.role));
     out("\n");
     style::facts(&[
         (
@@ -646,7 +655,7 @@ fn status(ctx: &Context) -> Result<()> {
         ),
         (
             ctx.t("Account", "账户"),
-            format!("{}  {}", style::out(Tone::Bold, &profile.username), style::out(Tone::Faint, role)),
+            format!("{}  {}", style::out(Tone::Bold, &profile.username), style::out(tone, role)),
         ),
         (
             ctx.t("Sign-in", "登录方式"),
@@ -909,9 +918,20 @@ pub fn rfc3339(at: OffsetDateTime) -> String {
     at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default()
 }
 
+/// Before names that are a whole subject, such as `CN=Example,O=Example Org`
+pub const DIRECTORY_NAME: &str = "dirName:";
+
 /// The type of a name from how it looks
 fn san(value: &str) -> Value {
-    let kind = if value.parse::<std::net::IpAddr>().is_ok() {
+    if let Some(name) = value.strip_prefix(DIRECTORY_NAME) {
+        return json!({"type": "DIRECTORY_NAME", "value": name});
+    }
+    if let Ok(ip) = value.parse::<std::net::Ipv6Addr>() {
+        // The server knows only the long form
+        let groups: Vec<String> = ip.segments().iter().map(|s| format!("{s:x}")).collect();
+        return json!({"type": "IP_ADDRESS", "value": groups.join(":")});
+    }
+    let kind = if value.parse::<std::net::Ipv4Addr>().is_ok() {
         "IP_ADDRESS"
     } else if value.contains("://") {
         "URI"
@@ -1493,6 +1513,7 @@ mod tests {
             ("10.0.0.1", "IP_ADDRESS"),
             ("::1", "IP_ADDRESS"),
             ("https://a.example", "URI"),
+            ("dirName:CN=a,O=b", "DIRECTORY_NAME"),
             ("me@a.example", "EMAIL"),
         ] {
             assert_eq!(san(v)["type"], kind, "{v}");
