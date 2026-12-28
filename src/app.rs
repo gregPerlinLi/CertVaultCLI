@@ -226,6 +226,8 @@ pub struct App {
     pub tool: usize,
     pub entry: usize,
     pub focus: Option<Body>,
+    /// The star the left arrow key came from, so the right one goes back to it
+    came_from: Option<Body>,
     pub search: String,
     pub searching: bool,
     pub overlay: Option<Overlay>,
@@ -277,6 +279,7 @@ impl App {
             tool: 0,
             entry: 0,
             focus: None,
+            came_from: None,
             search: String::new(),
             searching: false,
             overlay: None,
@@ -1269,6 +1272,8 @@ impl App {
             // The tools lie side by side when there is room
             KeyCode::Down if self.page == Page::Tools => self.step(self.tool_columns()),
             KeyCode::Up if self.page == Page::Tools => self.step(-self.tool_columns()),
+            KeyCode::Right if self.page == Page::Dashboard => self.star_along(true),
+            KeyCode::Left if self.page == Page::Dashboard => self.star_along(false),
             KeyCode::Down | KeyCode::Right | KeyCode::Char('j') => self.step(1),
             KeyCode::Up | KeyCode::Left | KeyCode::Char('k') => self.step(-1),
             KeyCode::PageDown => self.step(10),
@@ -1452,6 +1457,74 @@ impl App {
         }
     }
 
+    // ---- the constellation ----
+
+    /// Roots, the CAs below them, and certificates, as the headings say
+    fn column(&self, body: Body) -> u8 {
+        match body {
+            Body::Ca(i) if self.data.cas.get(i).is_some_and(|c| c.root) => 0,
+            Body::Ca(_) => 1,
+            Body::Cert(_) => 2,
+        }
+    }
+
+    fn issuer(&self, body: Body) -> Option<Body> {
+        let parent = match body {
+            Body::Ca(i) => self.data.cas.get(i)?.parent,
+            Body::Cert(i) => self.data.certs.get(i)?.ca,
+        };
+        parent.map(Body::Ca)
+    }
+
+    /// Where the stars were drawn, from top to bottom
+    fn stars(&self) -> Vec<(Body, Rect)> {
+        let star = |h: &(Rect, Action)| match h.1 {
+            Action::Focus(body) => Some((body, h.0)),
+            _ => None,
+        };
+        let mut stars: Vec<(Body, Rect)> = self.hits.iter().filter_map(star).collect();
+        stars.sort_by_key(|s| (s.1.y, s.1.x));
+        stars
+    }
+
+    /// Up and down: within a column. The first key only shows where the selection is.
+    fn star_beside(&mut self, by: i32) {
+        let stars = self.stars();
+        let Some(focus) = self.focus else {
+            self.focus = stars.iter().min_by_key(|s| self.column(s.0)).map(|s| s.0);
+            return;
+        };
+        let column: Vec<Body> =
+            stars.into_iter().map(|s| s.0).filter(|b| self.column(*b) == self.column(focus)).collect();
+        let Some(at) = column.iter().position(|b| *b == focus) else { return };
+        self.focus = Some(column[(at as i32 + by).clamp(0, column.len() as i32 - 1) as usize]);
+        self.came_from = None;
+    }
+
+    /// Right: to what this CA signed. Left: to the CA that signed this. Without one, to the nearest star on that side.
+    fn star_along(&mut self, right: bool) {
+        let Some(focus) = self.focus else { return self.star_beside(1) };
+        let stars = self.stars();
+        let Some(place) = stars.iter().find(|s| s.0 == focus).map(|s| s.1) else { return };
+        let here = self.column(focus);
+        let related = |b: Body| if right { self.issuer(b) == Some(focus) } else { self.issuer(focus) == Some(b) };
+        let on_side = |b: Body| if right { self.column(b) > here } else { self.column(b) < here };
+        let distance = |s: &&(Body, Rect)| (self.column(s.0).abs_diff(here), s.1.y.abs_diff(place.y));
+        let next = match self.came_from.filter(|b| right && related(*b)) {
+            Some(back) => Some(back),
+            None => stars
+                .iter()
+                .filter(|s| related(s.0))
+                .min_by_key(|s| s.1.y.abs_diff(place.y))
+                .or_else(|| stars.iter().filter(|s| on_side(s.0)).min_by_key(distance))
+                .map(|s| s.0),
+        };
+        if next.is_some() {
+            self.came_from = Some(focus).filter(|_| !right);
+            self.focus = next;
+        }
+    }
+
     /// Moves the selection of whatever is in front
     fn step(&mut self, by: i32) {
         let wrap = |i: usize, len: usize| (i as i32 + by).rem_euclid(len.max(1) as i32) as usize;
@@ -1471,20 +1544,7 @@ impl App {
             Some(Overlay::Show { scroll, .. }) => *scroll = scroll.saturating_add_signed(by as isize),
             Some(_) => {}
             None => match self.page {
-                Page::Dashboard => {
-                    // From root to certificate, in the order of the data
-                    let cas = self.data.cas.len();
-                    let total = cas + self.data.certs.len();
-                    if total == 0 {
-                        return;
-                    }
-                    let next = match self.focus {
-                        None => 0,
-                        Some(Body::Ca(i)) => wrap(i, total),
-                        Some(Body::Cert(i)) => wrap(cas + i, total),
-                    };
-                    self.focus = Some(if next < cas { Body::Ca(next) } else { Body::Cert(next - cas) });
-                }
+                Page::Dashboard => self.star_beside(by),
                 Page::Certs => {
                     let v = self.visible_certs();
                     let i = v.iter().position(|&c| c == self.cert).unwrap_or(0);

@@ -495,6 +495,15 @@ fn shell(p: &mut Painter, area: Rect, app: &App) -> Rect {
             ("?", p.lang.t("help", "帮助")),
             ("q", p.lang.t("quit", "退出")),
         ],
+        (_, Page::Dashboard) if app.loaded.is_some() => &[
+            ("←→", p.lang.t("issuer, issued", "上级、下级")),
+            ("↑↓", p.lang.t("same column", "同一列")),
+            ("Enter", p.lang.t("open", "打开")),
+            ("Tab", p.lang.t("buttons", "选择按钮")),
+            ("Ctrl+P", p.lang.t("commands", "命令")),
+            ("?", p.lang.t("help", "帮助")),
+            ("q", p.lang.t("quit", "退出")),
+        ],
         _ => &[
             ("↑↓", p.lang.t("select", "选择")),
             ("Enter", p.lang.t("open", "打开")),
@@ -708,7 +717,7 @@ fn runway(p: &mut Painter, r: Rect, app: &App) {
         let c = &certs[i];
         let y = list.y + n as u16 * step;
         let row = Rect::new(list.x - 1, y, w + 2, 1);
-        p.row_background(row, false);
+        p.row_background(row, app.focus == Some(Body::Cert(i)));
         let days = p.days(c.days);
         let color = match c.phase() {
             Phase::Live => th.ink_muted,
@@ -1145,6 +1154,49 @@ mod tests {
         v
     }
 
+    #[test]
+    fn arrows_follow_the_constellation() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        for (w, h) in [(60, 30), (80, 24), (140, 40)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut app = app(Lang::En, Theme::new(Mode::Dark, Depth::TrueColor), true);
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let press = |app: &mut App, from: Option<Body>, code| {
+                app.focus = from;
+                app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+                app.focus.unwrap()
+            };
+            let start = press(&mut app, None, KeyCode::Down);
+            assert!(matches!(start, Body::Ca(i) if app.data.cas[i].root));
+            // To the CA that signed it, and back again
+            let cert = Body::Cert(1);
+            let ca = press(&mut app, Some(cert), KeyCode::Left);
+            assert_eq!(ca, Body::Ca(app.data.certs[1].ca.unwrap()));
+            assert_eq!(press(&mut app, Some(ca), KeyCode::Right), cert);
+            // Every star from every direction
+            let mut seen = vec![start];
+            let mut n = 0;
+            while let Some(&body) = seen.get(n) {
+                for code in [KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right] {
+                    let next = press(&mut app, Some(body), code);
+                    if !seen.contains(&next) {
+                        seen.push(next);
+                    }
+                    let place = |b| app.hits.iter().find(|h| h.1 == Action::Focus(b)).unwrap().0;
+                    let (from, to) = (place(body), place(next));
+                    match code {
+                        KeyCode::Up => assert!(to.y <= from.y),
+                        KeyCode::Down => assert!(to.y >= from.y),
+                        KeyCode::Left => assert!(to.x <= from.x),
+                        _ => assert!(to.x >= from.x),
+                    }
+                }
+                n += 1;
+            }
+            assert_eq!(seen.len(), app.data.cas.len() + app.data.certs.len(), "{w}x{h}");
+        }
+    }
+
     /// Whatever can be clicked can be reached with the keyboard too
     #[test]
     fn nothing_needs_a_mouse() {
@@ -1203,6 +1255,10 @@ mod tests {
                 }
                 // Escape is the key for these
                 clickable.retain(|a| !matches!(a, Action::Close | Action::Nothing));
+                // The stars and the certificates beside them have a test of their own
+                if app.page == Page::Dashboard {
+                    clickable.retain(|a| !matches!(a, Action::Focus(_) | Action::OpenCert(_)));
+                }
                 for a in clickable.into_iter().filter(|a| !seen.contains(a)) {
                     let text = format!("{a:?} in {state:?} at {w}x{h}, loaded: {loaded}");
                     if !missing.contains(&text) {
