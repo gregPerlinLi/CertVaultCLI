@@ -1,0 +1,67 @@
+# Tests, builds and releases run on GitHub (.github/workflows/build.yaml), which has machines for every platform. GitLab
+# mirrors the branch and the tags there, and offers the same files as its own release.
+
+stages:
+  - mirror
+  - release
+
+github-mirror:
+  stage: mirror
+  image:
+    name: docker.sparkcr.cn/alpine/git:latest
+    entrypoint: [""]
+  tags:
+    - dev
+  variables:
+    GIT_DEPTH: "0"
+  before_script:
+    - git config --global --add safe.directory "${CI_PROJECT_DIR}"
+  script:
+    - |
+      set -eu
+      if [ -z "${GITHUB_TOKEN:-}" ]; then
+        echo "GITHUB_TOKEN is not set, nothing is mirrored."
+        exit 0
+      fi
+      git remote remove github 2>/dev/null || true
+      git remote add github "https://x-access-token:${GITHUB_TOKEN}@github.com/gregPerlinLi/CertVaultCLI.git"
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then target="refs/tags/${CI_COMMIT_TAG}"; else target="refs/heads/${CI_COMMIT_BRANCH}"; fi
+      git push github "${CI_COMMIT_SHA}:${target}"
+  allow_failure: true
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_TAG =~ /^v/'
+
+release:
+  stage: release
+  image: docker.sparkcr.cn/library/alpine:3.22
+  tags:
+    - dev
+  timeout: 1h
+  script:
+    - |
+      set -eu
+      sed -i 's#https\?://dl-cdn.alpinelinux.org/alpine#https://mirrors.aliyun.com/alpine#g' /etc/apk/repositories
+      apk add --no-cache curl jq
+      version="${CI_COMMIT_TAG#v}"
+      github="https://github.com/gregPerlinLi/CertVaultCLI/releases/download/${CI_COMMIT_TAG}"
+      packages="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/cvcli/${version}"
+      echo "Waiting for the release on GitHub"
+      for i in $(seq 80); do
+        curl -fsSL "${github}/SHA256SUMS" -o SHA256SUMS && break
+        sleep 30
+      done
+      links='[]'
+      for file in $(awk '{print $2}' SHA256SUMS); do
+        curl -fsSL --retry 5 --retry-all-errors "${github}/${file}" -o "${file}"
+      done
+      sha256sum -c SHA256SUMS
+      for file in $(awk '{print $2}' SHA256SUMS) SHA256SUMS; do
+        curl -fsS --retry 3 --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "${file}" "${packages}/${file}"
+        links=$(echo "${links}" | jq --arg n "${file}" --arg u "${packages}/${file}" '. + [{name: $n, url: $u, link_type: "package"}]')
+      done
+      jq -n --arg tag "${CI_COMMIT_TAG}" --arg name "cvcli ${version}" --arg notes "$(sh scripts/release-notes.sh "${version}")" \
+        --argjson links "${links}" '{tag_name: $tag, name: $name, description: $notes, assets: {links: $links}}' > release.json
+      curl -fsS --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --header "Content-Type: application/json" --data @release.json \
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases" -o /dev/null
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v/'
