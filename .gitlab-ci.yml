@@ -6,6 +6,7 @@ stages:
   - build
   - release
 
+# main is protected on GitHub and is merged there with a pull request of its own
 github-mirror:
   stage: mirror
   image:

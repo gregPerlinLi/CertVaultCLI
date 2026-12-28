@@ -4,20 +4,20 @@
 
 [CertVault](https://github.com/gregPerlinLi/CertVault)（自托管私有 PKI）的终端界面和命令行工具。适合日常使用、AI 助手调用、CI，也能让服务器自动续期证书。
 
-4.0 用 Rust 重写，需要 CertVault 4.0。目前是测试版，遇到问题欢迎反馈。
+4.0 用 Rust 重写，需要 CertVault 4.0。
 
 ## 安装
 
 Linux 和 macOS：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gregPerlinLi/CertVaultCLI/dev/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/gregPerlinLi/CertVaultCLI/main/install.sh | sh
 ```
 
 Windows（PowerShell）：
 
 ```powershell
-irm https://raw.githubusercontent.com/gregPerlinLi/CertVaultCLI/dev/install.ps1 | iex
+irm https://raw.githubusercontent.com/gregPerlinLi/CertVaultCLI/main/install.ps1 | iex
 ```
 
 也可以从[发布页面](https://github.com/gregPerlinLi/CertVaultCLI/releases)下载，使用镜像 `ghcr.io/gregperlinli/cvcli`，或用 `cargo build --release` 自行构建。
@@ -60,7 +60,7 @@ cvcli renew schedule
 
 ```yaml
 certificate:
-  image: ghcr.io/gregperlinli/cvcli:4.0.0-beta.6
+  image: ghcr.io/gregperlinli/cvcli:4.0.0
   variables:
     CVCLI_SERVER: https://vault.example.com
     # CVCLI_TOKEN：在 CI 设置中添加隐藏变量，填入 API 令牌
