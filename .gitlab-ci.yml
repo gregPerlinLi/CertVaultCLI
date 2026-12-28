@@ -1,8 +1,9 @@
-# Tests, builds and releases run on GitHub (.github/workflows/build.yaml), which has machines for every platform. GitLab
-# mirrors the branch and the tags there, and offers the same files as its own release.
+# GitLab builds and releases on its own and does not need GitHub. Every platform is built on Linux with cargo-zigbuild;
+# GitHub (.github/workflows/build.yaml) also runs the tests on macOS and Windows.
 
 stages:
   - mirror
+  - build
   - release
 
 github-mirror:
@@ -19,49 +20,116 @@ github-mirror:
   script:
     - |
       set -eu
-      if [ -z "${GITHUB_TOKEN:-}" ]; then
-        echo "GITHUB_TOKEN is not set, nothing is mirrored."
+      if [ -z "${GITHUB_TOKEN:-}" ] || [ -z "${GITHUB_REPO:-}" ]; then
+        echo "GITHUB_TOKEN or GITHUB_REPO is not set, nothing is mirrored."
         exit 0
       fi
       git remote remove github 2>/dev/null || true
-      git remote add github "https://x-access-token:${GITHUB_TOKEN}@github.com/gregPerlinLi/CertVaultCLI.git"
-      if [ -n "${CI_COMMIT_TAG:-}" ]; then target="refs/tags/${CI_COMMIT_TAG}"; else target="refs/heads/${CI_COMMIT_BRANCH}"; fi
-      git push github "${CI_COMMIT_SHA}:${target}"
+      git remote add github "https://x-access-token:${GITHUB_TOKEN}@${GITHUB_REPO#https://}"
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        # The tag itself, not only its commit
+        ref="refs/tags/${CI_COMMIT_TAG}:refs/tags/${CI_COMMIT_TAG}"
+      else
+        ref="${CI_COMMIT_SHA}:refs/heads/${CI_COMMIT_BRANCH}"
+      fi
+      for i in 1 2 3 4 5; do
+        git push github "${ref}" && exit 0
+        sleep 10
+      done
+      exit 1
   allow_failure: true
   rules:
     - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_TAG =~ /^v/'
+
+.rust:
+  image: docker.sparkcr.cn/messense/cargo-zigbuild:latest
+  tags:
+    - dev
+  # Does not wait for GitHub
+  needs: []
+  variables:
+    CARGO_HOME: ${CI_PROJECT_DIR}/.cargo
+    CARGO_HTTP_TIMEOUT: "10"
+    CARGO_NET_RETRY: "10"
+  before_script:
+    # Cargo does not read the replacement of a source from the environment
+    - mkdir -p "${CARGO_HOME}"
+    - |
+      cat > "${CARGO_HOME}/config.toml" <<'EOF'
+      [source.crates-io]
+      replace-with = "gdut"
+      [source.gdut]
+      registry = "sparse+https://repo.gdut.edu.cn/repository/crates.io-index/"
+      EOF
+  cache:
+    key: cargo
+    paths:
+      - .cargo/registry
+
+test:
+  extends: .rust
+  stage: build
+  script:
+    - rustup component add rustfmt
+    - cargo fmt --check
+    - cargo test --locked
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_TAG =~ /^v/'
+
+package:
+  extends: .rust
+  stage: build
+  parallel:
+    matrix:
+      - NAME: linux-x86_64
+        TARGET: x86_64-unknown-linux-musl
+      - NAME: linux-aarch64
+        TARGET: aarch64-unknown-linux-musl
+      - NAME: macos-x86_64
+        TARGET: x86_64-apple-darwin
+      - NAME: macos-aarch64
+        TARGET: aarch64-apple-darwin
+      - NAME: windows-x86_64
+        TARGET: x86_64-pc-windows-gnu
+      - NAME: windows-aarch64
+        TARGET: aarch64-pc-windows-gnullvm
+  script:
+    - sh scripts/package.sh "${NAME}" "${TARGET}"
+  artifacts:
+    paths:
+      - files/
+    expire_in: 1 day
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v/'
 
 release:
   stage: release
   image: docker.sparkcr.cn/library/alpine:3.22
   tags:
     - dev
-  timeout: 1h
+  needs:
+    - test
+    - package
   script:
     - |
       set -eu
       sed -i 's#https\?://dl-cdn.alpinelinux.org/alpine#https://mirrors.aliyun.com/alpine#g' /etc/apk/repositories
       apk add --no-cache curl jq
-      version="${CI_COMMIT_TAG#v}"
-      github="https://github.com/gregPerlinLi/CertVaultCLI/releases/download/${CI_COMMIT_TAG}"
+      version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+      [ "v${version}" = "${CI_COMMIT_TAG}" ] || { echo "Cargo.toml says ${version}, the tag ${CI_COMMIT_TAG}"; exit 1; }
       packages="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/cvcli/${version}"
-      echo "Waiting for the release on GitHub"
-      for i in $(seq 80); do
-        curl -fsSL "${github}/SHA256SUMS" -o SHA256SUMS && break
-        sleep 30
-      done
+      notes=$(sh scripts/release-notes.sh "${version}")
+      cd files
+      sha256sum cvcli-* > SHA256SUMS
+      cat SHA256SUMS
       links='[]'
-      for file in $(awk '{print $2}' SHA256SUMS); do
-        curl -fsSL --retry 5 --retry-all-errors "${github}/${file}" -o "${file}"
-      done
-      sha256sum -c SHA256SUMS
-      for file in $(awk '{print $2}' SHA256SUMS) SHA256SUMS; do
+      for file in *; do
         curl -fsS --retry 3 --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "${file}" "${packages}/${file}"
         links=$(echo "${links}" | jq --arg n "${file}" --arg u "${packages}/${file}" '. + [{name: $n, url: $u, link_type: "package"}]')
       done
-      jq -n --arg tag "${CI_COMMIT_TAG}" --arg name "cvcli ${version}" --arg notes "$(sh scripts/release-notes.sh "${version}")" \
-        --argjson links "${links}" '{tag_name: $tag, name: $name, description: $notes, assets: {links: $links}}' > release.json
-      curl -fsS --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --header "Content-Type: application/json" --data @release.json \
+      jq -n --arg tag "${CI_COMMIT_TAG}" --arg name "cvcli ${version}" --arg notes "${notes}" \
+        --argjson links "${links}" '{tag_name: $tag, name: $name, description: $notes, assets: {links: $links}}' > /tmp/release.json
+      curl -fsS --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --header "Content-Type: application/json" --data @/tmp/release.json \
         "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases" -o /dev/null
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v/'

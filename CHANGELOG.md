@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.0.0-beta.2
+
+- GitLab builds, tests and publishes the packages for all platforms itself; before, it copied them from GitHub
+- No changes in `cvcli` itself since 4.0.0-beta.1
+
 ## 4.0.0-beta.1
 
 A complete rewrite in Rust. It needs CertVault 4.0; the Go version (2.0.0) cannot sign in to CertVault 3 or later.
