@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs cvcli on Linux and macOS:
 #
-#   curl -fsSL https://raw.githubusercontent.com/gregPerlinLi/CertVaultCLI/dev/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/gregPerlinLi/CertVaultCLI/main/install.sh | sh
 #
 # CVCLI_VERSION      version to install, e.g. 4.0.0; the newest by default
 # CVCLI_INSTALL_DIR  target directory; /usr/local/bin for root, else ~/.local/bin

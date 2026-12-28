@@ -4,20 +4,20 @@
 
 Terminal UI and command line for [CertVault](https://github.com/gregPerlinLi/CertVault), a self-hosted private PKI. For people, for AI agents, for CI, and for servers that renew their certificates themselves.
 
-Version 4 is a rewrite in Rust and needs CertVault 4.0. It is a beta: please report what does not work.
+Version 4 is a rewrite in Rust and needs CertVault 4.0.
 
 ## Install
 
 Linux and macOS:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gregPerlinLi/CertVaultCLI/dev/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/gregPerlinLi/CertVaultCLI/main/install.sh | sh
 ```
 
 Windows (PowerShell):
 
 ```powershell
-irm https://raw.githubusercontent.com/gregPerlinLi/CertVaultCLI/dev/install.ps1 | iex
+irm https://raw.githubusercontent.com/gregPerlinLi/CertVaultCLI/main/install.ps1 | iex
 ```
 
 Or take a package from the [releases](https://github.com/gregPerlinLi/CertVaultCLI/releases), the image `ghcr.io/gregperlinli/cvcli`, or build it with `cargo build --release`.
@@ -60,7 +60,7 @@ The token file contains an API token with write access and the permissions `ssl:
 
 ```yaml
 certificate:
-  image: ghcr.io/gregperlinli/cvcli:4.0.0-beta.6
+  image: ghcr.io/gregperlinli/cvcli:4.0.0
   variables:
     CVCLI_SERVER: https://vault.example.com
     # CVCLI_TOKEN: a masked variable with an API token

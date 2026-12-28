@@ -1,6 +1,6 @@
 # Installs cvcli on Windows:
 #
-#   irm https://raw.githubusercontent.com/gregPerlinLi/CertVaultCLI/dev/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/gregPerlinLi/CertVaultCLI/main/install.ps1 | iex
 #
 # CVCLI_VERSION      version to install, e.g. 4.0.0; the newest by default
 # CVCLI_INSTALL_DIR  target directory; %LOCALAPPDATA%\Programs\cvcli by default
