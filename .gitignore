@@ -1,5 +1,2 @@
-# Build output
-/cv
-/certvaultcli
-*.exe
-dist/
+/target
+/dist

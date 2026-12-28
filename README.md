@@ -1,149 +1,109 @@
 # CertVault CLI
 
-A command-line interface for managing certificates with the CertVault API.
+[中文](README_CN.md)
 
-## Installation
+Terminal UI and command line for [CertVault](https://github.com/gregPerlinLi/CertVault), a self-hosted private PKI. For people, for AI agents, for CI, and for servers that renew their certificates themselves.
 
-```bash
-go install github.com/gregPerlinLi/CertVaultCLI@latest
-```
+Version 4 is a rewrite in Rust and needs CertVault 4.0.
 
-Or build from source:
+## Install
 
-```bash
-git clone https://github.com/gregPerlinLi/CertVaultCLI.git
-cd CertVaultCLI
-make build
-```
-
-## Configuration
+Linux and macOS:
 
 ```bash
-# Set the API endpoint (default: http://127.0.0.1:1888)
-cv config set-url https://your-certvault-server.com
-
-# Show current endpoint
-cv config get-url
+curl -fsSL https://raw.githubusercontent.com/gregPerlinLi/CertVaultCLI/main/install.sh | sh
 ```
 
-## Usage
+Windows (PowerShell):
 
-### Authentication
+```powershell
+irm https://raw.githubusercontent.com/gregPerlinLi/CertVaultCLI/main/install.ps1 | iex
+```
+
+Or take a package from the [releases](https://github.com/gregPerlinLi/CertVaultCLI/releases), the image `ghcr.io/gregperlinli/cvcli`, or build it with `cargo build --release`.
+
+## Start
 
 ```bash
-cv login                        # Interactive login
-cv login -u admin -p secret     # Non-interactive (not recommended)
-cv logout
+cvcli login vault.example.com   # opens the browser; --device on a computer without one
+cvcli                           # the interface
+cvcli cert list                 # or commands
+cvcli completion --install      # Tab completes names of certificates and CAs too
 ```
 
-### User Profile
+In the interface, `Ctrl+P` finds everything and `?` shows the keys. `cvcli <command> --help` explains each command with examples, in English or Chinese.
+
+## Private keys
+
+They are only written to files that you alone can read. You approve each export in the web UI after comparing a code, and the key is encrypted for this computer on its way. `--password-stdin` uses the account password instead.
 
 ```bash
-cv profile                      # Show current user profile
-cv profile update --display-name "New Name" --email new@example.com
-cv profile update --password    # Change password (interactive)
+cvcli cert export www.example.com --out ./tls
+cvcli cert export www.example.com --format pfx
 ```
 
-### Sessions
+Formats: `pem`, `der`, `pfx`, `p7b`, `apple`, and `nginx`, `apache`, `haproxy`, `tomcat` with files that fit these servers.
+
+## Renew automatically
 
 ```bash
-cv session list                 # List your login sessions
-cv session logout <uuid>        # Logout a specific session
-cv session logout-all           # Logout all sessions
+cvcli renew add www.example.com --out /etc/nginx/tls --format nginx \
+  --reload "systemctl reload nginx" --token-file /etc/cvcli/token
+cvcli renew schedule
 ```
 
-### CA Certificates (User)
+The first command writes the files and remembers the certificate in `/etc/cvcli/certs.d` (`~/.config/cvcli/certs.d` when you are not root). The second checks twice a day: with systemd, launchd or the Windows task scheduler; `--cron` prints a line for cron. A certificate is renewed when a third of its validity is left. If the reload command fails, the old files come back. `--rotate-key` issues a new key each time.
 
-```bash
-cv ca list                      # List your allocated CAs
-cv ca get-cert <uuid>           # Print CA certificate PEM
-cv ca get-cert <uuid> -o ca.pem # Save to file
-cv ca get-cert <uuid> --chain   # Get full certificate chain
-cv ca get-cert <uuid> -a        # Analyze certificate details
+The token file contains an API token with write access and the permissions `ssl:renew` and `ssl:privkey:unattended`; add `ssl:issue` and `ssl:revoke` for `--rotate-key`.
+
+## CI
+
+```yaml
+certificate:
+  image: ghcr.io/gregperlinli/cvcli:4.0.0
+  variables:
+    CVCLI_SERVER: https://vault.example.com
+    # CVCLI_TOKEN: a masked variable with an API token
+  script:
+    - cvcli cert ensure --cn app.example.com --ca "Web CA" --out ./tls
 ```
 
-### SSL Certificates (User)
+`ensure` issues, renews or only downloads, whatever is needed.
 
-```bash
-cv cert list                           # List your SSL certificates
-cv cert get-cert <uuid>                # Print certificate PEM
-cv cert get-cert <uuid> -o cert.pem    # Save to file
-cv cert get-cert <uuid> -a             # Analyze certificate
-cv cert get-privkey <uuid>             # Get private key (interactive password)
-cv cert get-privkey <uuid> -o key.pem  # Save private key to file
-cv cert update-comment <uuid> "My cert"
-```
+## AI agents
 
-### Admin Commands
+`cvcli skill install` installs a skill for OpenCode, Claude Code, Codex and others. Agents ask you to approve each private key and are told never to read one.
 
-```bash
-cv admin users                         # List all users
-cv admin ca list                       # List all CAs
-cv admin ca get-cert <uuid>            # Get CA certificate
-cv admin ca get-privkey <uuid>         # Get CA private key
-cv admin ca update-comment <uuid> "comment"
-cv admin ca toggle-available <uuid>    # Toggle CA availability
-cv admin ca import --cert-file ca.pem --key-file ca.key --comment "My CA"
-cv admin ca bind <ca-uuid> user1 user2
-cv admin ca unbind <ca-uuid> user1
-cv admin ca bound-users <ca-uuid>
-cv admin ca unbound-users <ca-uuid>
-cv admin ca create-root --common-name "My Root CA" --not-after 2030-01-01
-cv admin ca create-int --parent-ca <uuid> --common-name "My Int CA" --not-after 2028-01-01
-cv admin cert issue --ca-uuid <uuid> --common-name example.com --not-after 2026-01-01
-cv admin cert renew <uuid>
-cv admin cert delete <uuid>
-```
+`--json` prints JSON, also for errors (on standard error).
 
-### Superadmin Commands
+| Exit code | |
+|---|---|
+| 1 | Failed |
+| 2 | Wrong arguments |
+| 3 | Not signed in |
+| 4 | Not allowed |
+| 5 | Not found |
+| 6 | A name matches several |
+| 7 | Server not reachable |
+| 8 | Not approved |
 
-```bash
-cv superadmin sessions                         # List all sessions
-cv superadmin user-sessions <username>         # List a user's sessions
-cv superadmin force-logout <username>          # Force logout a user
-cv superadmin create-user --username bob --email bob@example.com --role user
-cv superadmin update-user <username> --display-name "Bob Smith"
-cv superadmin update-role <username> admin
-cv superadmin delete-user <username>
-cv superadmin count-ca
-cv superadmin count-cert
-```
+## Settings
 
-## Project Structure
+| Option | Environment | |
+|---|---|---|
+| `--server` | `CVCLI_SERVER` | Name or address of the server |
+| | `CVCLI_TOKEN`, `CVCLI_TOKEN_FILE` | API token, instead of a sign-in |
+| | `CVCLI_CONFIG_DIR` | Directory of the configuration |
+| | `CVCLI_FILE_PASSWORD` | Password of files that are read |
+| `--lang en\|zh` | `CVCLI_LANG` | Language, follows the system by default |
+| `--color truecolor\|256\|none` | `CVCLI_COLOR` | Colors, detected by default; `NO_COLOR` is respected |
+| `--reduced-motion` | `CVCLI_REDUCED_MOTION=true` | No animations |
+| `--theme dark\|light` | `CVCLI_THEME` | Theme of the interface |
 
-```
-.
-├── cmd/                    # Cobra CLI commands
-│   ├── root.go
-│   ├── login.go
-│   ├── logout.go
-│   ├── config.go
-│   ├── profile.go
-│   ├── session.go
-│   ├── ca.go
-│   ├── cert.go
-│   ├── admin.go
-│   └── superadmin.go
-├── internal/
-│   ├── api/                # HTTP client and API types
-│   │   ├── client.go
-│   │   ├── types.go
-│   │   ├── auth.go
-│   │   ├── user.go
-│   │   ├── admin.go
-│   │   └── superadmin.go
-│   ├── config/             # Configuration management
-│   │   └── config.go
-│   └── ui/                 # Terminal UI helpers
-│       ├── styles.go
-│       ├── table.go
-│       ├── spinner.go
-│       └── prompts.go
-├── main.go
-├── go.mod
-└── Makefile
-```
+## Tests
+
+`cargo test`, and `tests/e2e.py` against a test server (never one that is in use).
 
 ## License
 
-MIT
+[Apache License 2.0](LICENSE)
