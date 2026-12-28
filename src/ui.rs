@@ -167,6 +167,15 @@ impl Painter<'_> {
         }
     }
 
+    /// Of admins and superadmins, as in the web UI
+    pub fn role_color(&self, role: u8) -> Option<Rgb> {
+        match role {
+            1 => None,
+            2 => Some(self.th.accent),
+            _ => Some(self.th.danger),
+        }
+    }
+
     fn phase_color(&self, p: Phase) -> Rgb {
         match p {
             Phase::Live => self.th.success,
@@ -376,8 +385,9 @@ fn shell(p: &mut Painter, area: Rect, app: &App) -> Rect {
         if wide && nav.height > 18 {
             let y = nav.bottom() - 3;
             if let Some(user) = &app.data.user {
-                p.text(nav.x + 1, y, nav.width - 1, &user.username, th.ink);
-                p.text(nav.x + 1, y + 1, nav.width - 1, app.ctx.role(user.role), th.accent);
+                let color = p.role_color(user.role);
+                p.bold(nav.x + 1, y, nav.width - 1, &user.username, color.unwrap_or(th.ink));
+                p.text(nav.x + 1, y + 1, nav.width - 1, app.ctx.role(user.role), color.unwrap_or(th.ink_muted));
             }
             p.text(nav.x + 1, y + 2, nav.width - 1, &host(app), th.ink_faint);
             p.click(Rect::new(nav.x, y, nav.width, 3), Action::Servers);

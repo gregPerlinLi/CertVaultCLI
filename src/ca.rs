@@ -9,7 +9,7 @@ use serde_json::json;
 use crate::api::{Ca, Client, Issued};
 use crate::bundle::{self, Bundle};
 use crate::cli::{
-    Context, days_left, expiry, find_ca, head, key_name, life, password_for_input, rfc3339, short, title,
+    Context, days_left, expiry, find_ca, head, key_name, life, password_for_input, rfc3339, role_tone, short, title,
 };
 use crate::completion;
 use crate::error::{Error, Kind, Result};
@@ -329,7 +329,7 @@ pub fn run(ctx: &Context, command: CaCommand) -> Result<()> {
                     cell(Tone::Bold, &u.username),
                     cell(Tone::Plain, u.display_name.clone().unwrap_or_default()),
                     cell(Tone::Faint, u.email.clone().unwrap_or_default()),
-                    cell(Tone::Plain, ctx.role(u.role)),
+                    cell(role_tone(u.role), ctx.role(u.role)),
                 ]
             }));
             style::table(&rows, 2, &[3, 1]);

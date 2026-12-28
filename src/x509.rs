@@ -7,6 +7,7 @@ use x509_parser::prelude::*;
 use x509_parser::public_key::PublicKey;
 
 use crate::bundle;
+use crate::cli::DIRECTORY_NAME;
 use crate::error::{Error, Result};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -65,6 +66,7 @@ pub fn read_der(der: &[u8]) -> Result<Info> {
             match name {
                 GeneralName::DNSName(n) | GeneralName::URI(n) | GeneralName::RFC822Name(n) => names.push(n.to_string()),
                 GeneralName::IPAddress(b) => names.extend(ip(b)),
+                GeneralName::DirectoryName(n) => names.push(format!("{DIRECTORY_NAME}{n}")),
                 _ => {}
             }
         }

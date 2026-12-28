@@ -32,6 +32,7 @@ pub fn server_message(message: &str) -> String {
         "The CA does not exist." => "CA 不存在，或者已停用",
         "The CA is not yours." => "你不能使用这个 CA",
         "The CA does not allow sub CA." | "The parent CA does not allow sub CA." => "上级 CA 不允许签发子 CA",
+        "Certificate expiry cannot exceed CA expiry" => "有效期不能超过签发 CA 的到期时间",
         "The user does not exist." => "用户不存在",
         "The request does not exist." => "请求不存在",
         "Password validation failed." => "账户密码不正确",

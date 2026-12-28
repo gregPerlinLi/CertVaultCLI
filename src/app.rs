@@ -153,6 +153,8 @@ pub enum Action {
     Search,
     Field(usize),
     Choose(usize, usize),
+    AddName,
+    RemoveName(usize),
     Browse(usize),
     Entry(usize),
     /// Takes the directory the browser shows
@@ -234,6 +236,8 @@ pub struct App {
     pub page_since: Instant,
     pub overlay_since: Instant,
     selected_since: Instant,
+    last_key: Instant,
+    pasting: bool,
     /// What can be clicked, filled while drawing; later entries are on top
     pub hits: Vec<(Rect, Action)>,
     pub mouse: Option<(u16, u16)>,
@@ -277,6 +281,8 @@ impl App {
             page_since: now,
             overlay_since: now,
             selected_since: now,
+            last_key: now,
+            pasting: false,
             hits: Vec::new(),
             mouse: None,
             quit: false,
@@ -704,16 +710,34 @@ impl App {
             Action::Field(n) => {
                 if let Some(f) = self.form() {
                     f.focus = n;
+                    f.current().into_iter().for_each(forms::Field::refresh);
                 }
             }
             Action::Choose(field, n) => {
                 if let Some(Overlay::Form(f)) = &mut self.overlay {
                     f.focus = field;
-                    if let Input::Choice { chosen, .. } = &mut f.fields[field].input {
-                        *chosen = n;
+                    match &mut f.fields[field].input {
+                        Input::Choice { chosen, .. } => *chosen = n,
+                        Input::Number { .. } => {
+                            f.fields[field].set(&n.to_string());
+                            f.fields[field].refresh();
+                        }
+                        _ => {}
                     }
                     f.error = None;
                     f.changed(&self.data.cas);
+                }
+            }
+            Action::AddName => {
+                if let Some(f) = self.form() {
+                    f.error = None;
+                    f.add_name("");
+                }
+            }
+            Action::RemoveName(n) => {
+                if let Some(f) = self.form() {
+                    f.error = None;
+                    f.remove_name(n);
                 }
             }
             Action::Browse(n) => {
@@ -1029,11 +1053,23 @@ impl App {
     }
 
     fn paste(&mut self, text: &str) {
-        if let Some(field) = self.form().filter(|f| f.browser.is_none()).and_then(Form::current) {
-            if matches!(field.input, Input::Path { directory: false }) && text.contains("-----BEGIN ") {
-                field.set("");
-                // Terminals send carriage returns for line breaks
-                field.pasted = Some(text.replace("\r\n", "\n").replace('\r', "\n"));
+        if let Some(f) = self.form().filter(|f| f.browser.is_none()) {
+            if forms::is_content(text) {
+                // Into the first empty field for a file when another one has the focus
+                let here = f.fields.get(f.focus).is_some_and(|x| x.takes_content());
+                let free = |x: &forms::Field| x.takes_content() && x.text.is_empty() && x.pasted.is_none();
+                let target = if here { Some(f.focus) } else { f.fields.iter().position(free) };
+                if let Some(n) = target {
+                    f.focus = n;
+                    f.error = None;
+                    f.fields[n].set("");
+                    // Terminals send carriage returns for line breaks
+                    f.fields[n].pasted = Some(text.replace("\r\n", "\n").replace('\r', "\n"));
+                    return;
+                }
+            }
+            if f.paste_names(text) {
+                f.error = None;
                 return;
             }
         }
@@ -1041,6 +1077,7 @@ impl App {
     }
 
     fn typed(&mut self, c: char) {
+        let more = self.pasting;
         match &mut self.overlay {
             Some(Overlay::Palette { query, selected }) => {
                 query.push(c);
@@ -1049,7 +1086,7 @@ impl App {
             Some(Overlay::Form(f)) if f.busy.is_none() && f.done.is_none() => {
                 f.error = None;
                 if let Some(field) = f.current() {
-                    field.insert(c);
+                    field.insert(c, more);
                 }
             }
             None if self.searching => {
@@ -1070,6 +1107,9 @@ impl App {
 
     fn key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // Faster than anybody types: the terminal sends pasted text as keys
+        self.pasting = self.last_key.elapsed() < Duration::from_millis(60);
+        self.last_key = Instant::now();
         if ctrl && k.code == KeyCode::Char('c') {
             self.quit = true;
             return;
@@ -1085,6 +1125,18 @@ impl App {
                 KeyCode::Char('o') => {
                     if let Some(n) = self.form().map(|f| f.focus) {
                         self.act(Action::Browse(n));
+                    }
+                }
+                KeyCode::Char('d') => {
+                    if let Some(n) = self.form().map(|f| f.focus) {
+                        self.act(Action::RemoveName(n));
+                    }
+                }
+                // A line break, when the terminal does not turn it into Enter
+                KeyCode::Char('j') => {
+                    let more = self.pasting;
+                    if let Some(field) = self.form().and_then(Form::current) {
+                        field.line_break(more);
                     }
                 }
                 KeyCode::Char('u') => {
@@ -1169,6 +1221,20 @@ impl App {
     fn overlay_key(&mut self, code: KeyCode) {
         if self.form().is_some_and(|f| f.browser.is_some()) {
             return self.browser_key(code);
+        }
+        let more = self.pasting;
+        if let Some(field) = self.form().and_then(Form::current) {
+            if code == KeyCode::Enter && field.line_break(more) {
+                return;
+            }
+            if matches!(field.input, Input::Button) && matches!(code, KeyCode::Enter | KeyCode::Char(' ')) {
+                return self.act(Action::AddName);
+            }
+            // Deleting in an empty name removes its line
+            if field.id == forms::Id::NameValue && field.text.is_empty() && code == KeyCode::Backspace {
+                let n = self.form().map_or(0, |f| f.focus);
+                return self.act(Action::RemoveName(n));
+            }
         }
         match code {
             KeyCode::Esc => return self.act(Action::Close),
@@ -1414,6 +1480,40 @@ pub mod tests {
         a.handle(Event::Paste("-----BEGIN CERTIFICATE-----\rAA==\r-----END CERTIFICATE-----\r".into()));
         let Some(Overlay::Form(f)) = &a.overlay else { panic!("no dialog") };
         assert!(f.get(Id::File).unwrap().pasted.as_ref().unwrap().contains("-----\nAA==\n"));
+    }
+
+    /// Terminals without bracketed paste send every character and line break as a key
+    #[test]
+    fn content_that_arrives_as_keys_is_no_path() {
+        let mut a = plain();
+        a.act(Action::Tool(0));
+        let pem = "-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n";
+        for c in pem.repeat(2).chars() {
+            press(&mut a, if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) });
+        }
+        let Some(Overlay::Form(f)) = &a.overlay else { panic!("no dialog") };
+        let field = f.get(Id::File).unwrap();
+        assert!(f.focus == 0 && field.text.is_empty() && !field.incomplete());
+        assert_eq!(field.pasted.as_deref(), Some(pem.repeat(2).as_str()));
+    }
+
+    #[test]
+    fn a_bare_key_is_never_shown() {
+        // An Ed25519 key without the lines around it
+        let body = "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
+        for keys in [false, true] {
+            let mut a = plain();
+            a.act(Action::Tool(0));
+            if keys {
+                body.chars().for_each(|c| press(&mut a, KeyCode::Char(c)));
+            } else {
+                a.handle(Event::Paste(body.into()));
+            }
+            let Some(Overlay::Form(f)) = &a.overlay else { panic!("no dialog") };
+            let field = f.get(Id::File).unwrap();
+            assert!(field.text.is_empty() && !field.incomplete());
+            assert_eq!(field.pasted.as_deref(), Some(body));
+        }
     }
 
     #[test]
