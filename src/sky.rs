@@ -3,7 +3,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
-use crate::data::{Ca, Cert, Phase, noise};
+use crate::data::{Cross, Data, Phase, noise};
 use crate::theme::{Theme, blend};
 
 type Rgb = (u8, u8, u8);
@@ -50,6 +50,8 @@ impl Dots {
 pub enum Body {
     Ca(usize),
     Cert(usize),
+    /// A CA of another admin
+    Foreign(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,7 +69,8 @@ pub struct Star {
 }
 
 /// Places every star; positions only depend on the data and the size
-pub fn layout(area: Rect, cas: &[Ca], certs: &[Cert]) -> Vec<Star> {
+pub fn layout(area: Rect, data: &Data) -> Vec<Star> {
+    let Data { cas, certs, foreign, .. } = data;
     let (w, h) = (area.width.max(8) as f32, area.height.max(4) as f32);
     let mut stars: Vec<Star> = Vec::new();
     let is_parent = |i: usize| cas.iter().any(|c| c.parent == Some(i));
@@ -78,7 +81,7 @@ pub fn layout(area: Rect, cas: &[Ca], certs: &[Cert]) -> Vec<Star> {
     };
     // CAs without sub-CAs are spread evenly in tree order and the others sit amid their children: no chain
     // crosses another
-    fn settle(cas: &[Ca], i: usize, next: &mut f32, row: &mut [f32]) {
+    fn settle(cas: &[crate::data::Ca], i: usize, next: &mut f32, row: &mut [f32]) {
         let children: Vec<usize> = (0..cas.len()).filter(|&k| cas[k].parent == Some(i)).collect();
         if children.is_empty() {
             row[i] = *next + 0.5;
@@ -95,6 +98,9 @@ pub fn layout(area: Rect, cas: &[Ca], certs: &[Cert]) -> Vec<Star> {
     for i in (0..cas.len()).filter(|&i| cas[i].parent.is_none()) {
         settle(cas, i, &mut ends, &mut row);
     }
+    // Those of others below, where they are in nobody's way
+    let below = ends;
+    ends += foreign.len() as f32;
     row.iter_mut().for_each(|y| *y /= ends.max(1.0));
     let mut taken: Vec<(u16, u16)> = Vec::new();
     let mut place = |x: f32, y: f32| {
@@ -131,6 +137,22 @@ pub fn layout(area: Rect, cas: &[Ca], certs: &[Cert]) -> Vec<Star> {
             life: c.life(),
         });
     }
+    for (i, c) in foreign.iter().enumerate() {
+        let tier = if c.signs { 0 } else { 1 };
+        let along = [0.07, 0.31][tier] + noise(&c.uuid, 1) * 0.06;
+        let (x, y) = place(along, (below + i as f32 + 0.5) / ends);
+        stars.push(Star {
+            body: Body::Foreign(i),
+            x,
+            y,
+            tier: tier as u8,
+            phase: Phase::Live,
+            glyph: "○",
+            parent: None,
+            urgency: 0.0,
+            life: 0.5,
+        });
+    }
     for (i, c) in certs.iter().enumerate() {
         let siblings: Vec<usize> = (0..certs.len()).filter(|&k| certs[k].ca == c.ca).collect();
         let n = siblings.iter().position(|&k| k == i).unwrap_or(0) as f32;
@@ -151,8 +173,79 @@ pub fn layout(area: Rect, cas: &[Ca], certs: &[Cert]) -> Vec<Star> {
     stars
 }
 
+/// Dashed arrows from the CA that signed to the one it vouches for, bent to one side so mutual ones stay apart
+pub fn draw_cross(
+    buf: &mut Buffer,
+    area: Rect,
+    th: &Theme,
+    stars: &[Star],
+    cross: &[Cross],
+    focus: Option<Body>,
+    ms: f32,
+) {
+    let shown = ((ms - 330.0) / 420.0).clamp(0.0, 1.0);
+    if shown == 0.0 {
+        return;
+    }
+    let mut dots = Dots::new(area);
+    let mut heads = Vec::new();
+    for c in cross {
+        let find = |b: Body| stars.iter().find(|s| s.body == b);
+        let (Some(from), Some(to)) = (find(c.from), find(c.to)) else { continue };
+        let hot = focus.is_some_and(|f| f == c.from || f == c.to);
+        let color = blend(th.well, th.accent, shown * if hot { 1.0 } else { 0.7 });
+        // In dots, which are about square
+        let at = |s: &Star| (((s.x - area.x) * 2 + 1) as f32, ((s.y - area.y) * 4 + 2) as f32);
+        let ((x0, y0), (x1, y1)) = (at(from), at(to));
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let length = dx.hypot(dy).max(1.0);
+        let bend = (6.0 + length * 0.18).min(26.0);
+        let inside = |v: f32, most: u16| v.clamp(1.0, most as f32 - 2.0);
+        let cx = inside((x0 + x1) / 2.0 - dy / length * bend, area.width * 2);
+        let cy = inside((y0 + y1) / 2.0 + dx / length * bend, area.height * 4);
+        let steps = (length * 1.6) as i32 + 4;
+        let point = |i: i32| {
+            let t = i as f32 / steps as f32;
+            let u = 1.0 - t;
+            (u * u * x0 + 2.0 * u * t * cx + t * t * x1, u * u * y0 + 2.0 * u * t * cy + t * t * y1)
+        };
+        let cell = |(x, y): (f32, f32)| (area.x + (x / 2.0) as u16, area.y + (y / 4.0) as u16);
+        // The arrow head is the last cell that touches neither a star nor the brackets around it
+        let free = |(x, y): (u16, u16)| !stars.iter().any(|s| s.y == y && s.x.abs_diff(x) < 2);
+        let Some(end) = (0..=steps).rev().find(|&i| free(cell(point(i)))) else { continue };
+        for i in (0..end).filter(|i| i / 5 % 2 == 0) {
+            let (x, y) = point(i);
+            dots.set((x as i32, y as i32), color);
+        }
+        let ((x, y), (tx, ty)) = (point(end), (x1, y1));
+        let head = match ((tx - x).abs() > (ty - y).abs(), tx > x, ty > y) {
+            (true, true, _) => "▸",
+            (true, false, _) => "◂",
+            (false, _, true) => "▾",
+            _ => "▴",
+        };
+        heads.push((cell((x, y)), head, color));
+    }
+    dots.paint(buf, th, true);
+    for (at, head, color) in heads {
+        if let Some(cell) = buf.cell_mut(at) {
+            cell.set_symbol(head).set_fg(th.color(color));
+        }
+    }
+}
+
 /// `ms`: time since the page opened, stars light up tier by tier. `pulse`: seconds for the glow of expiring stars.
-pub fn draw(buf: &mut Buffer, area: Rect, th: &Theme, stars: &[Star], focus: Option<Body>, ms: f32, pulse: f32) {
+#[allow(clippy::too_many_arguments)]
+pub fn draw(
+    buf: &mut Buffer,
+    area: Rect,
+    th: &Theme,
+    stars: &[Star],
+    cross: &[Cross],
+    focus: Option<Body>,
+    ms: f32,
+    pulse: f32,
+) {
     // Faint stars far away
     for y in area.y..area.bottom() {
         for x in area.x..area.right() {
@@ -198,6 +291,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, th: &Theme, stars: &[Star], focus: Opt
         }
         dots.paint(buf, th, true);
     }
+    draw_cross(buf, area, th, stars, cross, focus, ms);
 
     for s in stars {
         let shown = seen(s.tier);
@@ -233,11 +327,11 @@ mod tests {
 
     #[test]
     fn stars_stay_inside_at_any_size() {
-        let crate::data::Data { cas, certs, .. } = crate::data::demo();
+        let data = crate::data::demo();
         for (w, h) in [(20, 5), (60, 14), (200, 60)] {
             let area = Rect::new(3, 2, w, h);
-            let stars = layout(area, &cas, &certs);
-            assert_eq!(stars.len(), cas.len() + certs.len());
+            let stars = layout(area, &data);
+            assert_eq!(stars.len(), data.cas.len() + data.certs.len() + data.foreign.len());
             assert!(stars.iter().all(|s| area.contains((s.x, s.y).into())));
         }
     }
