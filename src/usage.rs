@@ -22,7 +22,7 @@ const EXAMPLES: &[(&str, &[&str])] = &[
     ("cvcli cert renew", &["cvcli cert renew www.example.com --days 90"]),
     (
         "cvcli cert export",
-        &["cvcli cert export www.example.com --out ./tls", "cvcli cert export www.example.com --no-key"],
+        &["cvcli cert export www.example.com --out ./tls", "cvcli cert export www.example.com --format pfx"],
     ),
     ("cvcli cert ensure", &["cvcli cert ensure --cn app.example.com --out ./tls"]),
     ("cvcli cert comment", &["cvcli cert comment www.example.com \"Public website\""]),
@@ -31,12 +31,111 @@ const EXAMPLES: &[(&str, &[&str])] = &[
     ("cvcli ca", &["cvcli ca list"]),
     ("cvcli ca show", &["cvcli ca show \"Web CA\""]),
     ("cvcli ca export", &["cvcli ca export \"Web CA\" --chain --out ca.pem"]),
+    ("cvcli ca create", &["cvcli ca create --cn \"Web CA\" --parent \"Root CA\" --days 1825"]),
+    ("cvcli ca import", &["cvcli ca import ca.pem ca.key", "cvcli ca import ca.pfx"]),
+    ("cvcli ca renew", &["cvcli ca renew \"Web CA\" --days 1825"]),
+    ("cvcli ca comment", &["cvcli ca comment \"Web CA\" \"Public website\""]),
+    ("cvcli ca enable", &["cvcli ca enable \"Web CA\""]),
+    ("cvcli ca disable", &["cvcli ca disable \"Web CA\""]),
+    ("cvcli ca revoke", &["cvcli ca revoke \"Web CA\" --reason ca-compromise"]),
+    ("cvcli ca delete", &["cvcli ca delete \"Web CA\""]),
+    ("cvcli ca users", &["cvcli ca users \"Web CA\""]),
+    ("cvcli ca bind", &["cvcli ca bind \"Web CA\" alice bob"]),
+    ("cvcli ca unbind", &["cvcli ca unbind \"Web CA\" bob"]),
+    ("cvcli tool", &["cvcli tool inspect server.pfx", "cvcli tool convert cert.pem key.pem --to pfx"]),
+    ("cvcli tool inspect", &["cvcli tool inspect server.pfx"]),
+    ("cvcli tool chain", &["cvcli tool chain fullchain.pem ca.pem"]),
+    ("cvcli tool match", &["cvcli tool match cert.pem key.pem"]),
+    ("cvcli tool convert", &["cvcli tool convert cert.pem chain.pem key.pem --to pfx --out ./windows"]),
+    (
+        "cvcli renew",
+        &[
+            "cvcli renew add www.example.com --out /etc/nginx/tls --reload \"systemctl reload nginx\"",
+            "cvcli renew",
+            "cvcli renew schedule",
+        ],
+    ),
+    (
+        "cvcli renew add",
+        &[
+            "cvcli renew add www.example.com --out /etc/nginx/tls --reload \"systemctl reload nginx\" --token-file /etc/cvcli/token",
+        ],
+    ),
+    ("cvcli renew remove", &["cvcli renew remove www.example.com"]),
+    ("cvcli renew schedule", &["cvcli renew schedule", "cvcli renew schedule --cron"]),
     ("cvcli request wait", &["cvcli request wait 3885be11-4084-4538-9fa0-70ffe4c4cbe0"]),
     ("cvcli request cancel", &["cvcli request cancel 3885be11-4084-4538-9fa0-70ffe4c4cbe0"]),
     ("cvcli completion", &["cvcli completion --install", "cvcli completion zsh"]),
 ];
 
 const ZH: &[(&str, &str)] = &[
+    ("Tools for certificate files; nothing is sent to the server", "证书文件工具，不会向服务器发送任何内容"),
+    ("Renew the certificates managed on this computer", "续期这台电脑上托管的证书"),
+    ("Create a root CA, or an intermediate CA with --parent", "创建根 CA；加上 --parent 则创建中间 CA"),
+    ("Import a CA with its private key", "导入 CA 及其私钥"),
+    ("File with the certificate, or a PFX file with both", "证书文件，或同时包含证书和私钥的 PFX 文件"),
+    ("File with the private key", "私钥文件"),
+    ("File with the certificate", "证书文件"),
+    ("Renew a CA; it keeps its key", "续期 CA，私钥不变"),
+    ("Let a CA issue certificates again", "启用 CA，允许它继续签发证书"),
+    ("Stop a CA from issuing certificates", "停用 CA，不再签发证书"),
+    ("Revoke an intermediate CA; this cannot be undone", "吊销中间 CA，无法撤销"),
+    ("Delete a CA; this cannot be undone", "删除 CA，无法撤销"),
+    ("Do not ask; needs --confirm-name too", "不再询问，需要同时使用 --confirm-name"),
+    ("Name of the CA, to confirm that it is the right one", "CA 的名称，用来确认没有选错"),
+    ("List the users who can use a CA", "列出可以使用某个 CA 的用户"),
+    ("List those who cannot use it instead", "改为列出不能使用它的用户"),
+    ("Let users request certificates from a CA", "绑定用户，允许他们向 CA 申请证书"),
+    ("Stop users from requesting certificates from a CA", "解绑用户，不再允许他们向 CA 申请证书"),
+    ("Usernames", "用户名，可以有多个"),
+    ("Common name of the CA", "CA 的通用名称"),
+    ("CA that signs the new one; a root CA is created without it", "签发新 CA 的上级 CA，省略时创建根 CA"),
+    ("Let the new CA sign further CAs; root CAs always can", "允许新 CA 再签发子 CA，根 CA 始终可以"),
+    ("Algorithm of a root CA; intermediate CAs follow their parent", "根 CA 的算法，中间 CA 与上级相同"),
+    ("Bits of the key: 2048 to 5120 for RSA, 384 or 521 for EC", "密钥长度：RSA 为 2048 到 5120，EC 为 384 或 521"),
+    ("Two-letter country code; that of the parent by default", "两位国家代码，默认与上级 CA 相同，下面几项也一样"),
+    ("Province or state", "省 / 州"),
+    ("City", "城市"),
+    ("Organization", "组织"),
+    ("Organizational unit", "组织单位"),
+    ("Show what is in a certificate, key, PFX or P7B file", "查看证书、私钥、PFX 或 P7B 文件的内容"),
+    ("File to read; standard input for -", "要读取的文件，- 表示标准输入"),
+    ("Check a chain of certificates: order, signatures and validity", "检查证书链的顺序、签名和有效期"),
+    ("Files to read; standard input for -", "要读取的文件，可以有多个，- 表示标准输入"),
+    ("Check whether a private key belongs to a certificate", "检查私钥与证书是否匹配"),
+    ("Convert certificates and keys to another format", "转换证书和私钥的格式"),
+    ("Files to read, e.g. a certificate, its chain and its key", "要读取的文件，例如证书、证书链和私钥"),
+    ("Format to write", "目标格式"),
+    ("Directory to write to", "输出目录"),
+    ("Old encryption for Windows versions before 2019", "使用旧的加密方式，兼容 2019 之前的 Windows"),
+    ("Read the password for the new file from this file", "从这个文件读取新文件的密码"),
+    ("Format of the files; those without a password", "文件格式，仅限不需要密码的格式"),
+    ("Format of the files", "文件格式"),
+    ("Read the password that protects the private key from this file", "从这个文件读取保护私钥的密码"),
+    ("Only this certificate, by the name of its file", "只处理这一张，填写托管名称"),
+    ("Renew even if it is not due yet", "即使未到续期时间也续期"),
+    ("Only show what would be done", "只显示会做什么，不实际执行"),
+    ("Wait a random time up to this many minutes first, for timers", "先随机等待，最多这么多分钟，供定时任务使用"),
+    (
+        "Manage a certificate on this computer: write its files and keep them renewed",
+        "在这台电脑上托管一张证书：写入文件并保持续期",
+    ),
+    ("List the managed certificates", "列出托管的证书"),
+    ("Stop managing a certificate; its files stay", "停止托管，证书文件会保留"),
+    ("Name of the file in certs.d", "托管名称，即 certs.d 中的文件名"),
+    ("Run the renewal automatically, twice a day", "设置自动续期，每天检查两次"),
+    ("Remove the timer again", "移除定时任务"),
+    ("Print the lines for cron instead of installing a timer", "只输出 cron 配置，不安装定时任务"),
+    ("Directory for the files", "存放文件的目录"),
+    ("Read the password for the private key from this file", "从这个文件读取私钥密码"),
+    ("Command that makes the server load the new files", "让服务重新加载证书的命令"),
+    ("Owner of the files, as user or user:group", "文件所有者，格式为 用户 或 用户:用户组"),
+    ("Permissions of the private key; 640 lets the group read it", "私钥权限，640 表示用户组可读"),
+    ("Validity of renewed certificates in days", "续期后的有效期（天）"),
+    ("Issue a certificate with a new key instead of renewing", "签发使用新私钥的证书，而不是续期"),
+    ("Revoke the replaced certificate once the new one is in use", "新证书启用后吊销旧证书"),
+    ("File with the API token to use; needed for timers", "存放 API 令牌的文件，定时任务建议使用"),
+    ("Name of the file in certs.d; that of the certificate by default", "托管名称，默认与证书名称相同"),
     (
         "CertVault in the terminal. Without a command, the interface opens (still a prototype with fictional data)",
         "在终端中使用 CertVault。不带命令时打开界面（目前仍是使用虚构数据的原型）",
@@ -384,13 +483,16 @@ mod tests {
         for (path, examples) in EXAMPLES {
             for example in *examples {
                 assert!(example.starts_with(path), "{example}");
-                let words = example
-                    .split(" < ")
-                    .next()
-                    .unwrap()
-                    .replace("\"Web CA\"", "Web")
-                    .replace("\"Public website\"", "x");
-                let result = Args::command().try_get_matches_from(words.split(' '));
+                let example = example.split(" < ").next().unwrap();
+                let words: Vec<String> = example
+                    .split('"')
+                    .enumerate()
+                    .flat_map(|(i, part)| match i % 2 {
+                        1 => vec![part.to_string()],
+                        _ => part.split_whitespace().map(String::from).collect(),
+                    })
+                    .collect();
+                let result = Args::command().try_get_matches_from(words);
                 assert!(result.is_ok(), "{example}: {}", result.unwrap_err());
             }
         }

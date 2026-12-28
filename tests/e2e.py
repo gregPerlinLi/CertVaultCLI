@@ -144,6 +144,90 @@ check("ensure renews", r4.get("action") == "renewed" and r4["uuid"] == r1["uuid"
 check("the token is not saved", not os.path.exists(kw["CVCLI_CONFIG_DIR"] + "/credentials.toml"))
 check("denied", cv("cert", "delete", uuid, "--yes", **kw)[0] == 4)
 
+# Formats
+pw = f"{HOME}/pfx-password"; open(pw, "w").write("Päss wörd1\n")
+CIPW = {**kw}
+def exp(fmt, *more):
+    d = f"{HOME}/f-{fmt}{len(more)}"
+    code, out, err = cv("cert", "export", r1["uuid"], "--format", fmt, "--out", d, *more, **CIPW)
+    if code:
+        print(err)
+    return d
+cert_key = openssl("x509", "-in", f"{HOME}/ci/cert.pem", "-noout", "-pubkey")
+P = ["-passin", "file:" + pw]
+for legacy in ([], ["--legacy"]):
+    d = exp("pfx", "--password-file", pw, *legacy)
+    lib = ["-legacy"] if legacy else []
+    key = subprocess.run(["openssl", "pkcs12", *lib, "-in", f"{d}/certificate.pfx", *P, "-nodes", "-nocerts"], capture_output=True, text=True).stdout
+    pub = subprocess.run(["openssl", "pkey", "-pubout"], input=key, capture_output=True, text=True).stdout.strip()
+    check("pfx " + " ".join(legacy), pub == cert_key)
+d = exp("tomcat", "--password-file", pw)
+r = subprocess.run(["keytool", "-list", "-keystore", f"{d}/keystore.p12", "-storepass:file", pw], capture_output=True, text=True)
+check("java reads the keystore", "PrivateKeyEntry" in r.stdout, r.stdout + r.stderr)
+d = exp("pem", "--password-file", pw)
+check("encrypted pem", "ENCRYPTED" in open(f"{d}/privkey.pem").read() and openssl("pkey", "-in", f"{d}/privkey.pem", *P, "-pubout") == cert_key)
+d = exp("der")
+check("der", openssl("pkey", "-inform", "DER", "-in", f"{d}/privkey.der", "-pubout") == cert_key and openssl("x509", "-inform", "DER", "-in", f"{d}/cert.der", "-noout", "-pubkey") == cert_key)
+d = exp("p7b")
+check("p7b has the chain", openssl("pkcs7", "-in", f"{d}/certificates.p7b", "-print_certs", "-noout").count("subject=") >= 3)
+d = exp("haproxy")
+check("haproxy", openssl("pkey", "-in", f"{d}/haproxy.pem", "-pubout") == cert_key and oct(os.stat(f"{d}/haproxy.pem").st_mode)[-3:] == "600")
+import plistlib, base64
+d = exp("apple", "--password-file", pw)
+prof = plistlib.load(open(f"{d}/certificate.mobileconfig", "rb"))
+types = [p["PayloadType"].split(".")[-1] for p in prof["PayloadContent"]]
+open(f"{HOME}/apple.p12", "wb").write(prof["PayloadContent"][-1]["PayloadContent"])
+check("apple profile", types[0] == "root" and types[-1] == "pkcs12" and "PRIVATE KEY" in subprocess.run(["openssl", "pkcs12", "-legacy", "-in", f"{HOME}/apple.p12", *P, "-nodes", "-nocerts"], capture_output=True, text=True).stdout, types)
+check("password is required", cv("cert", "export", r1["uuid"], "--format", "pfx", "--out", HOME, **CIPW)[0] == 2)
+
+# Tools
+t = f"{HOME}/tool"; os.makedirs(t)
+ok = lambda *a, **k: cv("tool", *a, **k)[0] == 0
+for alg, args in {"rsa": ["RSA", "-pkeyopt", "rsa_keygen_bits:2048"], "ec": ["EC", "-pkeyopt", "ec_paramgen_curve:P-384"], "ed": ["ED25519"]}.items():
+    openssl("genpkey", "-algorithm", *args, "-out", f"{t}/{alg}.key")
+    openssl("req", "-x509", "-new", "-key", f"{t}/{alg}.key", "-utf8", "-subj", f"/CN={alg} tëst", "-days", "9", "-out", f"{t}/{alg}.pem")
+    check(alg + " match", ok("match", f"{t}/{alg}.pem", f"{t}/{alg}.key") and not ok("match", f"{t}/{alg}.pem", f"{HOME}/ci/privkey.pem"))
+    check(alg + " convert and read back", ok("convert", f"{t}/{alg}.pem", f"{t}/{alg}.key", "--to", "pfx", "--password-file", pw, "--out", f"{t}/{alg}")
+          and js("tool", "inspect", f"{t}/{alg}/certificate.pfx", CVCLI_FILE_PASSWORD="Päss wörd1").get("privateKey", {}).get("matches") is True)
+openssl("rsa", "-in", f"{t}/rsa.key", "-traditional", "-out", f"{t}/rsa1.key")
+openssl("ec", "-in", f"{t}/ec.key", "-out", f"{t}/ec1.key")
+check("old key formats", ok("match", f"{t}/rsa.pem", f"{t}/rsa1.key") and ok("match", f"{t}/ec.pem", f"{t}/ec1.key"))
+openssl("pkcs8", "-topk8", "-in", f"{t}/ec.key", "-passout", "pass:x", "-out", f"{t}/enc.key")
+check("encrypted key", ok("match", f"{t}/ec.pem", f"{t}/enc.key", CVCLI_FILE_PASSWORD="x") and not ok("match", f"{t}/ec.pem", f"{t}/enc.key", CVCLI_FILE_PASSWORD="y"))
+check("chain", js("tool", "chain", f"{HOME}/ca.pem", f"{HOME}/ci/cert.pem").get("status") == "complete"
+      and js("tool", "chain", f"{HOME}/ci/cert.pem").get("status") == "incomplete")
+check("p7b is read", len(js("tool", "inspect", f"{HOME}/f-p7b0/certificates.p7b").get("certificates", [])) >= 3)
+
+# Managed certificates
+state = f"{HOME}/reloads"
+good = f"echo x >> {state}"
+bad = f"echo x >> {state}; grep -q x {HOME}/broken 2>/dev/null && echo oops >&2 && exit 1; true"
+tf = f"{HOME}/token"; open(tf, "w").write(ci + "\n")
+R = dict(CVCLI_CONFIG_DIR=tempfile.mkdtemp(), CVCLI_SERVER=URL)
+www = f"{HOME}/www"
+a = js("renew", "add", r1["uuid"], "--out", www, "--reload", bad, "--token-file", tf, "--name", "web", "--mode", "640", "--days", "60", **R)
+check("managed", a.get("name") == "web" and openssl("pkey", "-in", f"{www}/privkey.pem", "-pubout") == cert_key and oct(os.stat(f"{www}/privkey.pem").st_mode)[-3:] == "640", a)
+st = lambda *x: js("renew", *x, **R)
+s1 = st(); check("deployed state is known", s1[0]["status"] == "unchanged", s1)
+check("nothing to do", st()[0]["status"] == "unchanged")
+serial = lambda: openssl("x509", "-in", f"{www}/cert.pem", "-noout", "-serial")
+before = serial()
+check("forced renewal", st("--only", "web", "--force")[0]["status"] == "renewed" and serial() != before)
+open(f"{HOME}/broken", "w").write("x"); before = serial()
+code, out, err = cv("--json", "renew", "--only", "web", "--force", **R)
+check("failed reload puts the old files back", code == 1 and "oops" in out and serial() == before and not [f for f in os.listdir(www) if f.endswith(".old")], out + err)
+os.remove(f"{HOME}/broken")
+check("the next run catches up", st()[0]["status"] == "deployed" and serial() != before)
+cv("renew", "remove", "web", **R)
+check("no key is left behind", not [f for f in os.listdir(R["CVCLI_CONFIG_DIR"] + "/certs.d") if f.startswith("web.")] and os.path.exists(f"{www}/privkey.pem"))
+rot = js("renew", "add", r1["uuid"], "--out", f"{www}2", "--rotate-key", "--token-file", tf, "--name", "rot", "--format", "haproxy", "--days", "60", **R)
+r = st("--only", "rot", "--force")
+check("new key", r[0]["status"] == "renewed" and openssl("pkey", "-in", f"{www}2/haproxy.pem", "-pubout") not in ("", cert_key), r)
+new = json.loads(cv("--json", "renew", "list", **R)[1])[0]
+check("the file follows the new certificate", new["cert"] != r1["uuid"])
+js("cert", "delete", new["cert"], "--yes")
+check("removed certificate is reported", cv("renew", **R)[0] == 1)
+
 # Changes
 check("renew", js("cert", "renew", uuid, "--days", "90").get("uuid") == uuid)
 check("comment", cv("cert", "comment", uuid, "renamed")[0] == 0 and js("cert", "show", "renamed").get("uuid") == uuid)
@@ -151,6 +235,30 @@ check("revoking needs --yes", cv("cert", "revoke", uuid)[0] == 2)
 check("revoke", cv("cert", "revoke", uuid, "--reason", "superseded", "--yes")[0] == 0 and js("cert", "show", uuid).get("status") == "revoked")
 check("delete", cv("cert", "delete", uuid, "--yes")[0] == 0 and cv("cert", "show", uuid)[0] == 5)
 js("cert", "delete", r1.get("uuid", ""), "--yes")
+
+# CAs
+root = js("ca", "create", "--cn", "E2E Root", "--country", "cn", "--province", "GD", "--city", "GZ", "--organization", "E2E", "--unit", "QA", "--days", "3650")
+sub = js("ca", "create", "--cn", "E2E Issuing", "--parent", root.get("uuid", "-"))
+check("create CAs", "uuid" in root and "uuid" in sub, (root, sub))
+check("subject is needed", cv("ca", "create", "--cn", "x")[0] == 2)
+check("subject follows the parent", js("ca", "show", sub["uuid"]).get("parentCa") == root["uuid"])
+check("disable, enable", js("ca", "disable", sub["uuid"]).get("available") is False and js("ca", "disable", sub["uuid"]).get("available") is False
+      and js("ca", "show", sub["uuid"])["available"] is False and js("ca", "enable", sub["uuid"]) and js("ca", "show", sub["uuid"])["available"] is True)
+check("renew and comment", js("ca", "renew", sub["uuid"], "--days", "900").get("uuid") == sub["uuid"] and cv("ca", "comment", sub["uuid"], "E2E Renamed")[0] == 0)
+other = js("ca", "users", sub["uuid"], "--others")[0]["username"]
+names = lambda: [u["username"] for u in js("ca", "users", sub["uuid"])]
+check("bind", cv("ca", "bind", sub["uuid"], other)[0] == 0 and other in names())
+check("unbind", cv("ca", "unbind", sub["uuid"], other)[0] == 0 and other not in names())
+openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072", "-out", f"{t}/ca.key")
+openssl("req", "-x509", "-new", "-key", f"{t}/ca.key", "-subj", "/C=CN/ST=GD/L=GZ/O=E2E/OU=QA/CN=Imported", "-days", "900", "-out", f"{t}/ca.pem")
+imp = js("ca", "import", f"{t}/ca.pem", f"{t}/ca.key")
+check("import", js("ca", "show", "Imported").get("uuid") == imp.get("uuid"), imp)
+check("import refuses the wrong key", cv("ca", "import", f"{t}/ca.pem", f"{t}/rsa.key")[0] == 1)
+check("name is needed", cv("ca", "revoke", sub["uuid"])[0] == 2 and cv("ca", "revoke", sub["uuid"], "--yes", "--confirm-name", "Wrong")[0] == 2)
+check("roots cannot be revoked", cv("ca", "revoke", root["uuid"], "--yes", "--confirm-name", "E2E Root")[0] == 1)
+check("revoke CA", cv("ca", "revoke", sub["uuid"], "--reason", "superseded", "--yes", "--confirm-name", "E2E Renamed")[0] == 0 and cv("ca", "enable", sub["uuid"])[0] == 1)
+for c, n in ((sub, "E2E Renamed"), (root, "E2E Root"), (imp, "Imported")):
+    check("delete " + n, cv("ca", "delete", c["uuid"], "--yes", "--confirm-name", n)[0] == 0)
 check("activity", any(a["action"] == "SSL_DELETE" for a in js("audit")))
 for args in (["cert", "list"], ["ca", "list"], ["ca", "show", ca["uuid"]], ["audit"], ["server", "list"], ["status"]):
     for lang in ("en", "zh"):

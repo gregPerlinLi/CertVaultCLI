@@ -459,6 +459,50 @@ impl Client {
         self.call("DELETE", &format!("/user/cert/ssl/{uuid}"), &query, None).map(drop)
     }
 
+    // ---- managing CAs ----
+
+    pub fn create_ca(&self, body: Value) -> Result<Issued> {
+        parse(self.call("POST", "/admin/cert/ca", &[], Some(body))?)
+    }
+
+    pub fn import_ca(&self, cert: &str, key: &str, comment: &str) -> Result<Issued> {
+        let body = json!({"certificate": STANDARD.encode(cert), "privkey": STANDARD.encode(key), "comment": comment});
+        parse(self.call("POST", "/admin/cert/ca/import", &[], Some(body))?)
+    }
+
+    pub fn renew_ca(&self, uuid: &str, days: u32) -> Result<Issued> {
+        parse(self.call("PUT", &format!("/admin/cert/ca/{uuid}"), &[], Some(json!({"expiry": days})))?)
+    }
+
+    pub fn comment_ca(&self, uuid: &str, comment: &str) -> Result<()> {
+        let body = json!({"comment": comment});
+        self.call("PATCH", &format!("/admin/cert/ca/{uuid}/comment"), &[], Some(body)).map(drop)
+    }
+
+    /// Enables a disabled CA and the other way round
+    pub fn toggle_ca(&self, uuid: &str) -> Result<()> {
+        self.call("PATCH", &format!("/admin/cert/ca/{uuid}/available"), &[], None).map(drop)
+    }
+
+    pub fn revoke_ca(&self, uuid: &str, reason: u8) -> Result<()> {
+        self.call("POST", &format!("/admin/cert/ca/{uuid}/revoke"), &[], Some(json!({"reason": reason}))).map(drop)
+    }
+
+    pub fn delete_ca(&self, uuid: &str) -> Result<()> {
+        self.call("DELETE", &format!("/admin/cert/ca/{uuid}"), &[], None).map(drop)
+    }
+
+    /// Users who are bound to a CA, or the others
+    pub fn ca_users(&self, uuid: &str, bound: bool) -> Result<Vec<Profile>> {
+        self.all(&format!("/admin/cert/ca/{uuid}/bind{}", if bound { "" } else { "/not" }), &[])
+    }
+
+    pub fn bind(&self, uuid: &str, users: &[String], bind: bool) -> Result<()> {
+        let body: Vec<Value> = users.iter().map(|u| json!({"caUuid": uuid, "username": u})).collect();
+        let action = if bind { "create" } else { "delete" };
+        self.call("POST", &format!("/admin/cert/ca/binds/{action}"), &[], Some(json!(body))).map(drop)
+    }
+
     // ---- private keys ----
 
     /// With the account password

@@ -11,15 +11,20 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use crate::actions;
-use crate::api::{Ca, Cert, Client, Ticket};
+use crate::api::{Ca, Cert, Client, Issued, Ticket};
 use crate::app::Lang;
+use crate::bundle::{self, Key};
+use crate::ca::{self, CaCommand};
 use crate::completion::{self, Shell};
 use crate::config::{self, Config, Credential, Store};
 use crate::error::{Error, Kind, Result};
 use crate::files;
+use crate::formats::{self, Content, Format};
 use crate::login;
+use crate::renew::{self, Renew};
 use crate::seal::Recipient;
 use crate::style::{self, Cell, Tone, cell, print as out};
+use crate::tool::{self, ToolCommand};
 use crate::x509;
 
 #[derive(Subcommand)]
@@ -39,6 +44,11 @@ pub enum Command {
     /// Certificate authorities you can use
     #[command(subcommand)]
     Ca(CaCommand),
+    /// Tools for certificate files; nothing is sent to the server
+    #[command(subcommand)]
+    Tool(ToolCommand),
+    /// Renew the certificates managed on this computer
+    Renew(Renew),
     /// Private key requests waiting for approval in the web UI
     #[command(subcommand)]
     Request(RequestCommand),
@@ -163,7 +173,7 @@ pub enum CertCommand {
     },
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct Issue {
     /// Common name, usually the host name
     #[arg(long)]
@@ -186,6 +196,9 @@ pub struct Issue {
     /// Write the certificate, the chain and the private key to this directory
     #[arg(long, value_hint = ValueHint::DirPath)]
     out: Option<PathBuf>,
+    /// Format of the files; those without a password
+    #[arg(long, value_enum, default_value = "pem", requires = "out")]
+    format: Format,
 }
 
 #[derive(Args)]
@@ -205,6 +218,15 @@ pub struct Export {
     /// Directory to write to; several certificates get one each in it
     #[arg(long, default_value = ".", value_hint = ValueHint::DirPath)]
     out: PathBuf,
+    /// Format of the files
+    #[arg(long, value_enum, default_value = "pem")]
+    format: Format,
+    /// Read the password that protects the private key from this file
+    #[arg(long, value_hint = ValueHint::FilePath)]
+    password_file: Option<PathBuf>,
+    /// Old encryption for Windows versions before 2019
+    #[arg(long)]
+    legacy: bool,
     /// Only the certificate and its chain
     #[arg(long)]
     no_key: bool,
@@ -215,32 +237,8 @@ pub struct Export {
     #[arg(long, conflicts_with_all = ["no_key", "password_stdin"])]
     no_wait: bool,
     /// Print to standard output, private key included. Do not use it where an AI reads along
-    #[arg(long, conflicts_with_all = ["out", "no_wait", "json"])]
+    #[arg(long, conflicts_with_all = ["out", "no_wait", "json", "format"])]
     stdout: bool,
-}
-
-#[derive(Subcommand)]
-pub enum CaCommand {
-    /// List the CAs
-    List,
-    /// Show one CA
-    Show {
-        /// Name or UUID of the CA
-        #[arg(add = ArgValueCompleter::new(completion::cas))]
-        ca: String,
-    },
-    /// Write the certificate of a CA to a file, or print it
-    Export {
-        /// Name or UUID of the CA
-        #[arg(add = ArgValueCompleter::new(completion::cas))]
-        ca: String,
-        /// With the CAs above it, root included
-        #[arg(long)]
-        chain: bool,
-        /// File to write; printed when omitted
-        #[arg(long, value_hint = ValueHint::FilePath)]
-        out: Option<PathBuf>,
-    },
 }
 
 #[derive(Subcommand)]
@@ -282,6 +280,21 @@ struct Pending {
     secret: String,
     /// UUID and directory of each certificate
     certs: Vec<(String, PathBuf)>,
+    target: Target,
+}
+
+/// How exported files look
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Target {
+    format: Format,
+    password_file: Option<PathBuf>,
+    legacy: bool,
+}
+
+impl Target {
+    fn of(format: Format) -> Self {
+        Self { format, password_file: None, legacy: false }
+    }
 }
 
 pub fn run(ctx: &Context, command: Command) -> Result<()> {
@@ -299,14 +312,18 @@ pub fn run(ctx: &Context, command: Command) -> Result<()> {
         Command::Status => status(ctx),
         Command::Server(c) => servers(ctx, c),
         Command::Cert(c) => certs(ctx, c),
-        Command::Ca(c) => cas(ctx, c),
+        Command::Ca(c) => ca::run(ctx, c),
+        Command::Tool(c) => tool::run(ctx, c),
+        Command::Renew(args) => renew::run(ctx, args),
         Command::Request(RequestCommand::Wait { id }) => {
             let pending = load_pending(&id)?;
             let client = client_for(&pending.server)?;
             let recipient = Recipient::restore(&pending.secret)?;
             let ticket = client.ticket(&id)?;
+            let password =
+                password_for_file(ctx, pending.target.format, true, pending.target.password_file.as_deref())?;
             let keys = await_keys(ctx, &client, &recipient, &ticket)?;
-            write_all(ctx, &client, &pending.certs, keys)
+            write_all(ctx, &client, &pending.certs, keys, &pending.target, password.as_deref())
         }
         Command::Request(RequestCommand::Cancel { id }) => {
             let pending = load_pending(&id)?;
@@ -321,11 +338,11 @@ pub fn run(ctx: &Context, command: Command) -> Result<()> {
 }
 
 impl Context {
-    fn t(&self, en: &'static str, zh: &'static str) -> &'static str {
+    pub fn t(&self, en: &'static str, zh: &'static str) -> &'static str {
         self.lang.t(en, zh)
     }
 
-    fn client(&self) -> Result<Client> {
+    pub fn client(&self) -> Result<Client> {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let url = match (&self.server, env("CVCLI_SERVER")) {
             (Some(s), _) => Config::load()?.server(Some(s))?.url,
@@ -335,21 +352,21 @@ impl Context {
         client_for(&url)
     }
 
-    fn print(&self, value: &Value) {
+    pub fn print(&self, value: &Value) {
         out(&format!("{value:#}\n"));
     }
 
     /// The outcome of a change
-    fn done(&self, value: Value, text: &str) {
+    pub fn done(&self, value: Value, text: &str) {
         if self.json { self.print(&value) } else { style::success(text) }
     }
 
-    fn date(&self, at: OffsetDateTime) -> String {
+    pub fn date(&self, at: OffsetDateTime) -> String {
         let at = at.to_offset(time::UtcOffset::current_local_offset().unwrap_or(at.offset()));
         format!("{:04}-{:02}-{:02}", at.year(), at.month() as u8, at.day())
     }
 
-    fn left(&self, at: OffsetDateTime) -> String {
+    pub fn left(&self, at: OffsetDateTime) -> String {
         match (self.lang, days_left(at)) {
             (Lang::En, d) if d < 0 => format!("expired {}d ago", -d),
             (Lang::En, d) => format!("{d}d left"),
@@ -358,7 +375,33 @@ impl Context {
         }
     }
 
-    fn confirm(&self, question: &str, yes: bool) -> Result<()> {
+    pub fn note(&self, text: &str) {
+        if !self.json {
+            style::success(text);
+        }
+    }
+
+    pub fn role(&self, role: u8) -> &'static str {
+        match role {
+            1 => self.t("User", "用户"),
+            2 => self.t("Admin", "管理员"),
+            _ => self.t("Superadmin", "超级管理员"),
+        }
+    }
+
+    /// Whether somebody can answer
+    pub fn interactive(&self) -> bool {
+        !self.json && std::io::stdin().is_terminal()
+    }
+
+    pub fn ask(&self, question: &str) -> Result<String> {
+        eprint!("  {question} ");
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        Ok(answer.trim_end_matches(['\r', '\n']).to_string())
+    }
+
+    pub fn confirm(&self, question: &str, yes: bool) -> Result<()> {
         if yes {
             return Ok(());
         }
@@ -370,9 +413,8 @@ impl Context {
             .hint(tr!("In scripts, add --yes", "在脚本中请加上 --yes")));
         }
         eprintln!("{} {}", style::err(Tone::Warn, "!"), style::err(Tone::Bold, question));
-        eprint!("  {} [y/N] ", self.t("This cannot be undone. Continue?", "此操作无法撤销，继续吗？"));
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
+        let answer =
+            self.ask(&format!("{} [y/N]", self.t("This cannot be undone. Continue?", "此操作无法撤销，继续吗？")))?;
         if matches!(answer.trim(), "y" | "Y" | "yes") {
             Ok(())
         } else {
@@ -381,7 +423,7 @@ impl Context {
     }
 }
 
-fn client_for(url: &str) -> Result<Client> {
+pub fn client_for(url: &str) -> Result<Client> {
     let token = match (std::env::var("CVCLI_TOKEN"), std::env::var("CVCLI_TOKEN_FILE")) {
         (Ok(t), _) if !t.is_empty() => Some(t),
         (_, Ok(path)) if !path.is_empty() => {
@@ -394,6 +436,55 @@ fn client_for(url: &str) -> Result<Client> {
         return Ok(Client::new(url.to_string(), Some(credential), false));
     }
     Ok(Client::new(url.to_string(), config::credential(url)?, true))
+}
+
+/// With an API token from a file
+pub fn client_with(url: &str, token_file: &Path) -> Result<Client> {
+    let token = std::fs::read_to_string(token_file).map_err(|e| Error::from(e).context(token_file.display()))?;
+    Ok(Client::new(url.to_string(), Some(Credential::Token { token: token.trim().to_string() }), false))
+}
+
+/// The first line of a file
+pub fn password_from(path: &Path) -> Result<String> {
+    let text = std::fs::read_to_string(path).map_err(|e| Error::from(e).context(path.display()))?;
+    let password = text.lines().next().unwrap_or_default().to_string();
+    if password.is_empty() {
+        return Err(Error::failed(tr!("The file with the password is empty", "密码文件是空的")).context(path.display()));
+    }
+    Ok(password)
+}
+
+/// The password of a protected file that is read
+pub fn password_for_input(ctx: &Context, path: &Path) -> Result<String> {
+    if let Some(p) = std::env::var("CVCLI_FILE_PASSWORD").ok().filter(|p| !p.is_empty()) {
+        return Ok(p);
+    }
+    if !ctx.interactive() {
+        return Err(Error::new(Kind::Usage, tr!("The file is protected with a password", "文件受密码保护"))
+            .hint(tr!("Set CVCLI_FILE_PASSWORD", "请设置 CVCLI_FILE_PASSWORD")));
+    }
+    let name = path.display();
+    Ok(rpassword::prompt_password(tr!("Password of {name}: ", "{name} 的密码："))?)
+}
+
+/// The password for a private key that is written: from a file, asked for, or none when the format allows it
+pub fn password_for_file(ctx: &Context, format: Format, has_key: bool, file: Option<&Path>) -> Result<Option<String>> {
+    if let Some(path) = file {
+        return password_from(path).map(Some);
+    }
+    if !has_key || !format.needs_password() {
+        return Ok(None);
+    }
+    if !ctx.interactive() {
+        return Err(Error::new(Kind::Usage, tr!("This format needs a password", "这种格式需要密码"))
+            .hint(tr!("Put it into a file and add --password-file", "请把密码存入文件，并加上 --password-file")));
+    }
+    let password = rpassword::prompt_password(tr!("New password for the file: ", "为文件设置密码："))?;
+    let again = rpassword::prompt_password(tr!("Again: ", "再输入一次："))?;
+    if password.is_empty() || password != again {
+        return Err(Error::new(Kind::Usage, tr!("The passwords are empty or differ", "密码为空，或两次输入不一致")));
+    }
+    Ok(Some(password))
 }
 
 pub fn days_left(at: OffsetDateTime) -> i64 {
@@ -418,25 +509,25 @@ fn cert_tone(state: &str) -> Tone {
 }
 
 /// `2027-03-28  剩 90 天`, the second part in the tone of the state
-fn expiry(ctx: &Context, at: OffsetDateTime, tone: Tone) -> [Cell; 2] {
+pub fn expiry(ctx: &Context, at: OffsetDateTime, tone: Tone) -> [Cell; 2] {
     [cell(Tone::Plain, ctx.date(at)), cell(if tone == Tone::Good { Tone::Faint } else { tone }, ctx.left(at))]
 }
 
-fn head(titles: &[&str]) -> Vec<Cell> {
+pub fn head(titles: &[&str]) -> Vec<Cell> {
     titles.iter().map(|t| cell(Tone::Faint, *t)).collect()
 }
 
-fn short(uuid: &str) -> Cell {
+pub fn short(uuid: &str) -> Cell {
     cell(Tone::Faint, &uuid[..8.min(uuid.len())])
 }
 
 /// Name and state above the facts of one thing
-fn title(name: &str, state: &str, tone: Tone) {
+pub fn title(name: &str, state: &str, tone: Tone) {
     out(&format!("\n  {}  {}\n\n", style::out(Tone::Bold, name), style::out(tone, &format!("● {state}"))));
 }
 
 /// The part of the validity that is left
-fn life(from: OffsetDateTime, to: OffsetDateTime) -> f64 {
+pub fn life(from: OffsetDateTime, to: OffsetDateTime) -> f64 {
     let total = (to - from).as_seconds_f64();
     if total <= 0.0 { 0.0 } else { (to - OffsetDateTime::now_utc()).as_seconds_f64() / total }
 }
@@ -520,11 +611,7 @@ fn status(ctx: &Context) -> Result<()> {
         ctx.print(&json!({"url": client.url, "version": version, "username": profile.username, "role": profile.role}));
         return Ok(());
     }
-    let role = match profile.role {
-        1 => ctx.t("User", "用户"),
-        2 => ctx.t("Admin", "管理员"),
-        _ => ctx.t("Superadmin", "超级管理员"),
-    };
+    let role = ctx.role(profile.role);
     out("\n");
     style::facts(&[
         (
@@ -627,12 +714,12 @@ fn find<'a, T>(items: &'a [T], wanted: &str, uuid: fn(&T) -> &str, name: fn(&T) 
     }
 }
 
-fn find_cert<'a>(certs: &'a [Cert], wanted: &str) -> Result<&'a Cert> {
+pub fn find_cert<'a>(certs: &'a [Cert], wanted: &str) -> Result<&'a Cert> {
     find(certs, wanted, |c| &c.uuid, |c| &c.comment)
         .map_err(|e| elsewhere(e, tr!("All certificates: `cvcli cert list`", "查看所有证书：`cvcli cert list`")))
 }
 
-fn find_ca<'a>(cas: &'a [Ca], wanted: &str) -> Result<&'a Ca> {
+pub fn find_ca<'a>(cas: &'a [Ca], wanted: &str) -> Result<&'a Ca> {
     find(cas, wanted, |c| &c.uuid, |c| &c.comment)
         .map_err(|e| elsewhere(e, tr!("All CAs: `cvcli ca list`", "查看所有 CA：`cvcli ca list`")))
 }
@@ -649,7 +736,7 @@ fn cert_json(cert: &Cert) -> Value {
     v
 }
 
-fn key_name(algorithm: &str, size: Option<u32>) -> String {
+pub fn key_name(algorithm: &str, size: Option<u32>) -> String {
     match (algorithm, size) {
         ("EC", Some(n)) => format!("EC P-{n}"),
         ("RSA", Some(n)) => format!("RSA {n}"),
@@ -792,7 +879,7 @@ fn certs(ctx: &Context, command: CertCommand) -> Result<()> {
     }
 }
 
-fn rfc3339(at: OffsetDateTime) -> String {
+pub fn rfc3339(at: OffsetDateTime) -> String {
     at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default()
 }
 
@@ -822,6 +909,21 @@ fn all_names(cn: &str, others: &[String]) -> Vec<String> {
     names
 }
 
+/// Issuing writes the files at once, without asking for a password
+fn plain(format: Format) -> Result<()> {
+    if !format.needs_password() {
+        return Ok(());
+    }
+    Err(Error::new(
+        Kind::Usage,
+        tr!("This format needs a password and cannot be used here", "这种格式需要密码，不能在这里使用"),
+    )
+    .hint(tr!(
+        "Export it afterwards: `cvcli cert export <name> --format pfx`",
+        "请在签发后导出：`cvcli cert export <名称> --format pfx`"
+    )))
+}
+
 fn choose_ca(client: &Client, wanted: Option<&str>) -> Result<Ca> {
     let cas: Vec<Ca> = client.cas()?.into_iter().filter(|c| c.available && c.revoked_at.is_none()).collect();
     match (wanted, &cas[..]) {
@@ -840,19 +942,29 @@ fn choose_ca(client: &Client, wanted: Option<&str>) -> Result<Ca> {
     }
 }
 
-/// Issues and, with `out`, writes the files: the private key is only sent this once without an approval
-fn request(client: &Client, args: &Issue, ca: &Ca) -> Result<(String, OffsetDateTime, Vec<PathBuf>)> {
-    if let Some(dir) = &args.out {
-        // Before issuing, so the key is not lost to a directory that cannot be written
-        std::fs::create_dir_all(dir).map_err(|e| Error::from(e).context(dir.display()))?;
-        tempfile::tempfile_in(dir).map_err(|e| Error::from(e).context(dir.display()))?;
+impl Issue {
+    /// The same certificate once more, with a new key
+    pub fn again(info: &x509::Info, comment: &str, ca: &str, days: u32, key_size: Option<u32>) -> Self {
+        Self {
+            cn: info.common_name.clone(),
+            san: info.names.clone(),
+            ca: Some(ca.to_string()),
+            days,
+            key_size,
+            comment: Some(comment.to_string()),
+            out: None,
+            format: Format::Pem,
+        }
     }
-    let subject = x509::read(&client.pem("ca", &ca.uuid, false, false)?)?.subject;
-    let size = args.key_size.unwrap_or(if ca.algorithm == "RSA" { 2048 } else { 256 });
+}
+
+/// `args.ca` must be the UUID here
+pub fn issue_like(client: &Client, args: &Issue, subject: &x509::Subject, algorithm: &str) -> Result<Issued> {
+    let size = args.key_size.unwrap_or(if algorithm == "RSA" { 2048 } else { 256 });
     let names: Vec<Value> = all_names(&args.cn, &args.san).iter().map(|n| san(n)).collect();
-    let issued = client.issue(json!({
-        "caUuid": ca.uuid,
-        "algorithm": ca.algorithm,
+    client.issue(json!({
+        "caUuid": args.ca,
+        "algorithm": algorithm,
         "keySize": size,
         "commonName": args.cn,
         "subjectAltNames": names,
@@ -863,16 +975,28 @@ fn request(client: &Client, args: &Issue, ca: &Ca) -> Result<(String, OffsetDate
         "city": subject.city,
         "organization": subject.organization,
         "organizationalUnit": subject.unit,
-    }))?;
+    }))
+}
+
+/// Issues and, with `out`, writes the files: the private key is only sent this once without an approval
+fn request(client: &Client, args: &Issue, ca: &Ca) -> Result<(String, OffsetDateTime, Vec<PathBuf>)> {
+    if let Some(dir) = &args.out {
+        // Before issuing, so the key is not lost to a directory that cannot be written
+        std::fs::create_dir_all(dir).map_err(|e| Error::from(e).context(dir.display()))?;
+        tempfile::tempfile_in(dir).map_err(|e| Error::from(e).context(dir.display()))?;
+    }
+    let subject = x509::read(&client.pem("ca", &ca.uuid, false, false)?)?.subject;
+    let issued = issue_like(client, &Issue { ca: Some(ca.uuid.clone()), ..args.clone() }, &subject, &ca.algorithm)?;
     let mut files = Vec::new();
     if let Some(dir) = &args.out {
         let key = issued.privkey.as_deref().map(crate::api::decode).transpose()?;
-        files = write_files(client, &issued.uuid, dir, key.as_deref())?;
+        files = write_files(client, &issued.uuid, dir, key.as_deref(), &Target::of(args.format), None)?;
     }
     Ok((issued.uuid, issued.not_after, files))
 }
 
 fn issue(ctx: &Context, client: &Client, args: Issue) -> Result<()> {
+    plain(args.format)?;
     let ca = choose_ca(client, args.ca.as_deref())?;
     let (uuid, not_after, files) = request(client, &args, &ca)?;
     let text = match ctx.lang {
@@ -885,6 +1009,7 @@ fn issue(ctx: &Context, client: &Client, args: Issue) -> Result<()> {
 }
 
 fn ensure(ctx: &Context, client: &Client, args: Ensure) -> Result<()> {
+    plain(args.issue.format)?;
     let ca = choose_ca(client, args.issue.ca.as_deref())?;
     let name = args.issue.comment.as_deref().unwrap_or(&args.issue.cn);
     let wanted = all_names(&args.issue.cn, &args.issue.san);
@@ -919,13 +1044,13 @@ fn ensure(ctx: &Context, client: &Client, args: Ensure) -> Result<()> {
     }
     let mut files = Vec::new();
     if let Some(dir) = &args.issue.out {
-        let key = if has_key(dir, &public_key) {
+        let key = if has_key(dir, args.issue.format, &public_key) {
             None
         } else {
             let certs = [(cert.uuid.clone(), dir.clone())];
             keys_for(ctx, client, &certs)?.into_iter().next().map(|k| k.1)
         };
-        files = write_files(client, &cert.uuid, dir, key.as_deref())?;
+        files = write_files(client, &cert.uuid, dir, key.as_deref(), &Target::of(args.issue.format), None)?;
     }
     let text = match action {
         "renewed" => ctx.t("Certificate renewed", "证书已续期"),
@@ -936,43 +1061,60 @@ fn ensure(ctx: &Context, client: &Client, args: Ensure) -> Result<()> {
     Ok(())
 }
 
-/// The key in a directory is written together with its certificate, so their public keys tell whether it fits
-fn has_key(dir: &Path, public_key: &[u8]) -> bool {
-    dir.join("privkey.pem").exists()
-        && std::fs::read_to_string(dir.join("cert.pem"))
-            .ok()
-            .and_then(|pem| x509::read(&pem).ok())
-            .is_some_and(|info| info.public_key == public_key)
+/// Whether the directory already has the private key of a certificate
+fn has_key(dir: &Path, format: Format, public_key: &[u8]) -> bool {
+    let name = match format {
+        Format::Haproxy => "haproxy.pem",
+        Format::Der => "privkey.der",
+        Format::P7b => return true,
+        _ => "privkey.pem",
+    };
+    let Ok(data) = std::fs::read(dir.join(name)) else { return false };
+    let key = Key::from_pem(&String::from_utf8_lossy(&data)).or_else(|| Key::from_der(&data));
+    // HAProxy has key and certificate in one file, which is written anew
+    format != Format::Haproxy && key.and_then(|k| k.public).as_deref() == Some(public_key)
 }
 
 // ---- export ----
 
-fn write_files(client: &Client, uuid: &str, dir: &Path, key: Option<&[u8]>) -> Result<Vec<PathBuf>> {
-    let chain = x509::blocks(&client.pem("ssl", uuid, true, false)?);
-    let mut files = Vec::new();
-    let mut write = |name: &str, content: &[u8], mode: u32| {
-        let path = dir.join(name);
-        files::write(&path, content, mode)?;
-        files.push(path);
-        Ok::<_, Error>(())
+fn write_files(
+    client: &Client,
+    uuid: &str,
+    dir: &Path,
+    key: Option<&[u8]>,
+    target: &Target,
+    password: Option<&str>,
+) -> Result<Vec<PathBuf>> {
+    let mut chain = bundle::certs(&client.pem("ssl", uuid, true, target.format.needs_root())?);
+    let last_is_root = chain.len() > 1 && chain.last().is_some_and(|c| bundle::self_signed(c));
+    let root = if last_is_root { chain.pop() } else { None };
+    let unknown = || Error::failed(tr!("The server sent an unknown private key", "服务器返回了无法识别的私钥"));
+    let key = key.map(|k| Key::from_pem(&String::from_utf8_lossy(k)).ok_or_else(unknown)).transpose()?;
+    let content = Content {
+        chain: &chain,
+        root: root.as_deref(),
+        key: key.as_ref(),
+        password,
+        legacy: target.legacy,
+        identifier: &formats::apple_identifier(&client.url, uuid),
     };
-    // The key first: a certificate without its key would stop a web server
-    if let Some(key) = key {
-        write("privkey.pem", key, files::SECRET)?;
+    let mut files = Vec::new();
+    for file in formats::files(target.format, &content)? {
+        let path = dir.join(file.name);
+        files::write(&path, &file.content, file.mode)?;
+        files.push(path);
     }
-    write("cert.pem", chain.first().map_or("", |c| c).as_bytes(), files::PUBLIC)?;
-    write("chain.pem", chain.get(1..).unwrap_or_default().concat().as_bytes(), files::PUBLIC)?;
-    write("fullchain.pem", chain.concat().as_bytes(), files::PUBLIC)?;
     Ok(files)
 }
 
-fn list_files(ctx: &Context, files: &[PathBuf]) {
+pub fn list_files(ctx: &Context, files: &[PathBuf]) {
     if !ctx.json {
         for f in files {
             let name = f.file_name().unwrap_or_default().to_string_lossy();
             let path = f.display().to_string();
             // Secret files stand out; piped, the plain path is left
-            let secret = name == "privkey.pem";
+            let secret = ["privkey.pem", "privkey.der", "haproxy.pem"].contains(&&*name)
+                || [".pfx", ".p12", ".mobileconfig"].iter().any(|e| name.ends_with(e));
             out(&style::out(if secret { Tone::Warn } else { Tone::Plain }, &path));
             out("\n");
         }
@@ -981,17 +1123,30 @@ fn list_files(ctx: &Context, files: &[PathBuf]) {
 
 type Keys = Vec<(String, Vec<u8>)>;
 
-fn write_all(ctx: &Context, client: &Client, certs: &[(String, PathBuf)], keys: Keys) -> Result<()> {
+fn write_all(
+    ctx: &Context,
+    client: &Client,
+    certs: &[(String, PathBuf)],
+    keys: Keys,
+    target: &Target,
+    password: Option<&str>,
+) -> Result<()> {
     let mut results = Vec::new();
     let mut files = Vec::new();
     for (uuid, dir) in certs {
         let key = keys.iter().find(|k| &k.0 == uuid).map(|k| &k.1[..]);
-        let written = write_files(client, uuid, dir, key)?;
+        let written = write_files(client, uuid, dir, key, target, password)?;
         results.push(json!({"uuid": uuid, "files": written}));
         files.extend(written);
     }
     ctx.done(json!(results), ctx.t("Exported", "已导出"));
     list_files(ctx, &files);
+    if let ([(_, dir)], false, true) = (certs, ctx.json, std::io::stderr().is_terminal()) {
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.clone());
+        if let Some(usage) = target.format.usage(&dir) {
+            eprintln!("\n{}", style::err(Tone::Faint, &usage));
+        }
+    }
     Ok(())
 }
 
@@ -1006,8 +1161,19 @@ fn export(ctx: &Context, client: &Client, args: Export) -> Result<()> {
             certs.push((cert.uuid.clone(), dir));
         }
     }
-    if args.no_wait {
-        let (ticket, recipient) = ask(client, &certs)?;
+    if args.legacy && !args.format.needs_password() {
+        return Err(Error::new(Kind::Usage, tr!("--legacy is only for PFX files", "--legacy 只能用于 PFX 文件")));
+    }
+    let absolute = |p: &PathBuf| std::path::absolute(p).unwrap_or_else(|_| p.clone());
+    let target =
+        Target { format: args.format, password_file: args.password_file.as_ref().map(absolute), legacy: args.legacy };
+    let with_key = !args.no_key && args.format.has_key();
+    if args.no_wait && with_key {
+        if args.format.needs_password() && args.password_file.is_none() {
+            return Err(Error::new(Kind::Usage, tr!("This format needs a password", "这种格式需要密码"))
+                .hint(tr!("Put it into a file and add --password-file", "请把密码存入文件，并加上 --password-file")));
+        }
+        let (ticket, recipient) = ask(client, &certs, &target)?;
         let value = json!({
             "request": ticket.uuid,
             "status": ticket.status,
@@ -1024,7 +1190,9 @@ fn export(ctx: &Context, client: &Client, args: Export) -> Result<()> {
         }
         return Ok(());
     }
-    let keys = if args.no_key {
+    // Asked for before the approval, so nobody waits in vain
+    let password = password_for_file(ctx, args.format, with_key, args.password_file.as_deref())?;
+    let keys = if !with_key {
         Vec::new()
     } else if args.password_stdin {
         let mut password = String::new();
@@ -1043,10 +1211,10 @@ fn export(ctx: &Context, client: &Client, args: Export) -> Result<()> {
         }
         return Ok(());
     }
-    write_all(ctx, client, &certs, keys)
+    write_all(ctx, client, &certs, keys, &target, password.as_deref())
 }
 
-fn ask(client: &Client, certs: &[(String, PathBuf)]) -> Result<(Ticket, Recipient)> {
+fn ask(client: &Client, certs: &[(String, PathBuf)], target: &Target) -> Result<(Ticket, Recipient)> {
     let recipient = Recipient::new();
     let uuids: Vec<String> = certs.iter().map(|c| c.0.clone()).collect();
     let ticket = client.ask(&recipient, &uuids, host_name())?;
@@ -1055,6 +1223,7 @@ fn ask(client: &Client, certs: &[(String, PathBuf)]) -> Result<(Ticket, Recipien
         server: client.url.clone(),
         secret: recipient.secret(),
         certs: certs.iter().map(|(u, d)| (u.clone(), absolute(d))).collect(),
+        target: target.clone(),
     };
     let path = pending_path(&ticket.uuid)?;
     files::private_dir(path.parent().expect("inside the configuration"))?;
@@ -1063,15 +1232,19 @@ fn ask(client: &Client, certs: &[(String, PathBuf)]) -> Result<(Ticket, Recipien
 }
 
 /// Without anyone when the token may, else approved in the web UI
-fn keys_for(ctx: &Context, client: &Client, certs: &[(String, PathBuf)]) -> Result<Keys> {
+pub fn keys_for(ctx: &Context, client: &Client, certs: &[(String, PathBuf)]) -> Result<Keys> {
+    let mut first = None;
     if client.uses_token() {
         let keys: Result<Keys> = certs.iter().map(|(u, _)| Ok((u.clone(), client.privkey_unattended(u)?))).collect();
         match keys {
-            Err(e) if e.kind == Kind::Denied => {}
+            // The token may still ask for an approval. If it may not either, the first refusal says more, unless it
+            // is about the permission itself.
+            Err(e) if e.kind == Kind::Denied => first = Some(e).filter(|e| !e.message.contains("unattended")),
             other => return other,
         }
     }
-    let (ticket, recipient) = ask(client, certs)?;
+    let (ticket, recipient) = ask(client, certs, &Target::of(Format::Pem))
+        .map_err(|e| first.filter(|_| e.kind == Kind::Denied).unwrap_or(e))?;
     show_request(ctx, &ticket, &recipient);
     if login::has_browser() && std::io::stderr().is_terminal() {
         login::open_browser(&ticket.url);
@@ -1181,97 +1354,7 @@ fn host_name() -> Option<String> {
     std::env::var("COMPUTERNAME").ok()
 }
 
-// ---- CAs and activity ----
-
-fn cas(ctx: &Context, command: CaCommand) -> Result<()> {
-    let client = ctx.client()?;
-    let mut all = client.cas()?;
-    if client.stores() {
-        completion::remember_cas(&client.url, all.iter().map(|c| (c.uuid.clone(), c.comment.clone())).collect());
-    }
-    // Admins also see the CAs they manage without being bound to them
-    if let Ok(managed) = client.managed_cas() {
-        for ca in managed {
-            if !all.iter().any(|c| c.uuid == ca.uuid) {
-                all.push(ca);
-            }
-        }
-    }
-    let kind = |c: &Ca| if c.parent_ca.is_none() { ctx.t("root", "根") } else { ctx.t("intermediate", "中间") };
-    let state = |c: &Ca| match () {
-        _ if c.revoked_at.is_some() => (Tone::Bad, ctx.t("revoked", "已吊销")),
-        _ if !c.available => (Tone::Faint, ctx.t("disabled", "已停用")),
-        _ if days_left(c.not_after) < 0 => (Tone::Bad, ctx.t("expired", "已过期")),
-        _ if days_left(c.not_after) < 30 => (Tone::Warn, ctx.t("expiring", "即将到期")),
-        _ => (Tone::Good, ctx.t("valid", "有效")),
-    };
-    match command {
-        CaCommand::List if ctx.json => ctx.print(&json!(all)),
-        CaCommand::List => {
-            let mut rows = vec![head(&[
-                "UUID",
-                ctx.t("NAME", "名称"),
-                ctx.t("TYPE", "类型"),
-                ctx.t("KEY", "密钥"),
-                ctx.t("STATUS", "状态"),
-                ctx.t("EXPIRES", "到期"),
-                ctx.t("LEFT", "剩余"),
-            ])];
-            rows.extend(all.iter().map(|c| {
-                let (tone, name) = state(c);
-                let [date, left] = expiry(ctx, c.not_after, if tone == Tone::Faint { Tone::Good } else { tone });
-                vec![
-                    short(&c.uuid),
-                    cell(Tone::Bold, &c.comment),
-                    cell(Tone::Plain, kind(c)),
-                    cell(Tone::Faint, key_name(&c.algorithm, c.key_size)),
-                    cell(tone, format!("● {name}")),
-                    date,
-                    left,
-                ]
-            }));
-            style::table(&rows, 1, &[3, 5, 2, 0]);
-        }
-        CaCommand::Show { ca } => {
-            let ca = find_ca(&all, &ca)?;
-            if ctx.json {
-                ctx.print(&json!(ca));
-                return Ok(());
-            }
-            let (tone, name) = state(ca);
-            title(&ca.comment, name, tone);
-            style::facts(&[
-                ("UUID", ca.uuid.clone()),
-                (ctx.t("Type", "类型"), kind(ca).into()),
-                (ctx.t("Key", "密钥"), key_name(&ca.algorithm, ca.key_size)),
-                (ctx.t("Owner", "所有者"), ca.owner.clone()),
-                (ctx.t("Valid", "有效期"), format!("{} – {}", ctx.date(ca.not_before), ctx.date(ca.not_after))),
-                (
-                    "",
-                    format!(
-                        "{}  {}",
-                        style::meter(life(ca.not_before, ca.not_after), tone),
-                        style::out(tone, &ctx.left(ca.not_after))
-                    ),
-                ),
-            ]);
-            out("\n");
-        }
-        CaCommand::Export { ca, chain, out: path } => {
-            let ca = find_ca(&all, &ca)?;
-            let pem = client.pem("ca", &ca.uuid, chain, true)?;
-            match path {
-                Some(path) => {
-                    files::write(&path, pem.as_bytes(), files::PUBLIC)?;
-                    ctx.done(json!({"uuid": ca.uuid, "files": [path]}), &path.display().to_string());
-                }
-                None if ctx.json => ctx.print(&json!({"uuid": ca.uuid, "pem": pem})),
-                None => out(&pem),
-            }
-        }
-    }
-    Ok(())
-}
+// ---- activity ----
 
 fn audit(ctx: &Context, limit: u32) -> Result<()> {
     let entries = ctx.client()?.activity(limit)?;

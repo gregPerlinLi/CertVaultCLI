@@ -11,6 +11,11 @@ pub const PUBLIC: u32 = 0o644;
 
 /// Replaces a file in one step. The mode is set before anything is written to it (Unix).
 pub fn write(path: &Path, content: &[u8], mode: u32) -> Result<()> {
+    write_owned(path, content, mode, None)
+}
+
+/// With another owner, as user and group
+pub fn write_owned(path: &Path, content: &[u8], mode: u32, owner: Option<(u32, u32)>) -> Result<()> {
     let at = |e: std::io::Error| Error::from(e).context(path.display());
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir).map_err(at)?;
@@ -18,6 +23,14 @@ pub fn write(path: &Path, content: &[u8], mode: u32) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(at)?;
     set_mode(file.as_file(), mode).map_err(at)?;
     file.write_all(content).map_err(at)?;
+    #[cfg(unix)]
+    if let Some((user, group)) = owner {
+        std::os::unix::fs::fchown(file.as_file(), Some(user), Some(group)).map_err(at)?;
+        // Changing the owner may clear bits of the mode
+        set_mode(file.as_file(), mode).map_err(at)?;
+    }
+    #[cfg(not(unix))]
+    let _ = owner;
     file.as_file().sync_all().map_err(at)?;
     file.persist(path).map_err(|e| at(e.error))?;
     Ok(())

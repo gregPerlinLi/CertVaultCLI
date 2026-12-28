@@ -49,20 +49,25 @@ pub enum Store {
     File,
 }
 
-/// `~/.config/cvcli`, or `%APPDATA%\cvcli` on Windows
-pub fn dir() -> Result<PathBuf> {
+/// Where programs keep their configuration
+pub fn base() -> Result<PathBuf> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if let Some(dir) = var("CVCLI_CONFIG_DIR") {
-        return Ok(dir);
-    }
     let base = if cfg!(windows) {
         var("APPDATA")
     } else {
         var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|h| h.join(".config")))
     };
-    base.map(|b| b.join("cvcli")).ok_or_else(|| {
+    base.ok_or_else(|| {
         Error::failed(tr!("No home directory; set CVCLI_CONFIG_DIR", "找不到主目录，请设置 CVCLI_CONFIG_DIR"))
     })
+}
+
+/// `~/.config/cvcli`, or `%APPDATA%\cvcli` on Windows
+pub fn dir() -> Result<PathBuf> {
+    match std::env::var_os("CVCLI_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => Ok(PathBuf::from(dir)),
+        None => Ok(base()?.join("cvcli")),
+    }
 }
 
 /// `None` when the file does not exist

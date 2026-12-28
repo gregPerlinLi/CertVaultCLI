@@ -15,6 +15,8 @@ crossterm = "0.29"
 hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
 keyring = "4.2.0"
 rand = "0.10.5"
+p12-keystore = "0.4"
+pkcs8 = { version = "0.11", features = ["encryption", "3des", "sha1-insecure"] }
 ratatui = "0.30"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -24,8 +26,10 @@ time = { version = "0.3", features = ["formatting", "parsing", "macros", "local-
 toml = "1.2.3"
 unicode-width = "0.2"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json"] }
+ring = "0.17"
+rpassword = "8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-x509-parser = "0.18.1"
+x509-parser = { version = "0.18", features = ["verify"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
