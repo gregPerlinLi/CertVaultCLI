@@ -543,7 +543,7 @@ fn describe(app: &App, a: Action) -> String {
     let l = app.lang;
     match a {
         Action::Theme => l.t("switch theme", "切换主题").into(),
-        Action::Lang => l.t("切换为中文", "switch to English").into(),
+        Action::Lang => l.t("switch to 中文", "切换为 English").into(),
         Action::Refresh => l.t("refresh", "刷新").into(),
         Action::Palette => l.t("all commands", "打开命令面板").into(),
         Action::Issue => l.t("issue a certificate", "签发证书").into(),
@@ -551,6 +551,7 @@ fn describe(app: &App, a: Action) -> String {
         Action::ImportCa => l.t("import a CA", "导入 CA").into(),
         Action::Servers => l.t("switch server", "切换服务器").into(),
         Action::Search => l.t("search", "搜索").into(),
+        Action::Cross => l.t("show or hide cross-signings", "显示或隐藏交叉签发").into(),
         Action::SignIn => l.t("sign in", "登录").into(),
         Action::Go(page) => page.title(l).into(),
         Action::Do(verb) => verb.label(l, app.ca_available()).into(),
@@ -636,9 +637,10 @@ fn dashboard(p: &mut Painter, r: Rect, app: &App) {
         p.text(inner.x, inner.y, inner.width / 3, heads[0], th.ink_faint);
         p.center(inner, inner.y, heads[1], th.ink_faint);
         p.right(inner.right(), inner.y, heads[2], th.ink_faint);
-        let stars = sky::layout(map, all_cas, all_certs);
+        let stars = sky::layout(map, &app.data);
+        let cross = if app.show_cross { &app.data.cross[..] } else { &[] };
         let pulse = if app.reduced { 0.0 } else { app.started.elapsed().as_secs_f32() };
-        sky::draw(p.buf, map, &th, &stars, app.focus, app.since(app.page_since), pulse);
+        sky::draw(p.buf, map, &th, &stars, cross, app.focus, app.since(app.page_since), pulse);
         for s in &stars {
             p.click(Rect::new(s.x.saturating_sub(1), s.y, 3, 1), Action::Focus(s.body));
         }
@@ -647,7 +649,38 @@ fn dashboard(p: &mut Painter, r: Rect, app: &App) {
             p.center(map, map.y + map.height / 2, text, th.ink_muted);
         }
         let y = inner.bottom() - 1;
+        let whole = inner;
+        let mut inner = inner;
+        if !app.data.cross.is_empty() {
+            // The name of what is selected needs the room
+            let label = match app.focus {
+                None => format!("⇢ {} {} x", app.data.cross.len(), p.lang.t("cross-signed", "交叉签发")),
+                Some(_) => format!("⇢ {} x", app.data.cross.len()),
+            };
+            let place = Rect::new(whole.right().saturating_sub(cells(&label) + 2), y, cells(&label) + 2, 1);
+            let focused = p.stop(place, Action::Cross);
+            let color = if app.show_cross { th.accent } else { th.ink_faint };
+            let text = if focused { format!("[{label}]") } else { format!(" {label} ") };
+            let mut style = Style::new().fg(th.color(color));
+            if !app.show_cross {
+                style = style.add_modifier(Modifier::CROSSED_OUT);
+            }
+            if focused || p.hover(place) {
+                style = style.bg(th.color(th.accent_soft)).add_modifier(Modifier::BOLD);
+            }
+            p.styled(place.x, y, place.width, &text, style);
+            p.click(place, Action::Cross);
+            inner.width = inner.width.saturating_sub(place.width + 1);
+        }
+        if let Some(Body::Foreign(i)) = app.focus {
+            if let Some(c) = app.data.foreign.get(i) {
+                let used = p.bold(inner.x, y, inner.width / 2, &c.name, th.ink);
+                let text = p.lang.t("  CA of another admin", "  其他管理员的 CA");
+                p.text(inner.x + used, y, inner.width - used, text, th.ink_muted);
+            }
+        }
         let focused = app.focus.and_then(|body| match body {
+            Body::Foreign(_) => None,
             Body::Ca(i) => all_cas.get(i).map(|c| (&c.name, "CA", c.phase(), c.days)),
             Body::Cert(i) => all_certs.get(i).map(|c| (&c.name, "SSL", c.phase(), c.days)),
         });
@@ -655,8 +688,17 @@ fn dashboard(p: &mut Painter, r: Rect, app: &App) {
             Some((name, kind, phase, days)) => {
                 let used = p.bold(inner.x, y, inner.width / 2, name, th.ink);
                 let rest = format!("  {kind} · {}", p.status(phase, days));
-                p.text(inner.x + used, y, inner.width - used, &rest, p.phase_color(phase));
+                let mut x = inner.x + used;
+                x += p.text(x, y, inner.right().saturating_sub(x), &rest, p.phase_color(phase));
+                let by: Vec<&str> =
+                    cross.iter().filter(|c| Some(c.to) == app.focus).map(|c| body_name(app, c.from)).collect();
+                if !by.is_empty() {
+                    let by = by.join(", ");
+                    let text = tr!("  ⇠ cross-signed by {by}", "  ⇠ 由 {by} 交叉签发");
+                    p.text(x, y, inner.right().saturating_sub(x), &text, th.accent);
+                }
             }
+            None if matches!(app.focus, Some(Body::Foreign(_))) => {}
             None => {
                 let mut x = inner.x;
                 for phase in [Phase::Live, Phase::Expiring, Phase::Expired, Phase::Revoked] {
@@ -831,6 +873,14 @@ fn certs(p: &mut Painter, r: Rect, app: &App) {
     }
     // After the buttons for the certificate, which are needed more often
     p.stop(bar, Action::Search);
+}
+
+fn body_name(app: &App, body: Body) -> &str {
+    match body {
+        Body::Ca(i) => app.data.cas.get(i).map_or("—", |c| &c.name),
+        Body::Foreign(i) => app.data.foreign.get(i).map_or("—", |c| &c.name),
+        Body::Cert(i) => app.data.certs.get(i).map_or("—", |c| &c.name),
+    }
 }
 
 fn ca_name(app: &App, ca: Option<usize>) -> &str {
@@ -1011,7 +1061,7 @@ pub fn ca_details(p: &mut Painter, r: Rect, app: &App) {
     };
     let signed = app.data.certs.iter().filter(|k| k.ca == Some(app.ca)).count().to_string();
     let yes = |b: bool| if b { p.lang.t("yes", "是") } else { p.lang.t("no", "否") };
-    let rows = [
+    let mut rows = vec![
         (p.lang.t("Issuer", "签发者"), parent),
         (p.lang.t("Key", "密钥"), c.algorithm.clone()),
         (p.lang.t("Until", "到期"), c.until.clone()),
@@ -1020,6 +1070,16 @@ pub fn ca_details(p: &mut Painter, r: Rect, app: &App) {
         (p.lang.t("Signed", "已签发"), signed),
         ("UUID", c.uuid.clone()),
     ];
+    for x in &app.data.cross {
+        let until = &x.until;
+        if x.to == Body::Ca(app.ca) {
+            let by = body_name(app, x.from);
+            rows.push((p.lang.t("Cross", "交叉签发"), tr!("⇠ {until} by {by}", "⇠ {until} 由 {by}")));
+        } else if x.from == Body::Ca(app.ca) {
+            let to = body_name(app, x.to);
+            rows.push((p.lang.t("Cross", "交叉签发"), tr!("⇢ {until} for {to}", "⇢ {until} 为 {to}")));
+        }
+    }
     for (n, (label, value)) in rows.into_iter().enumerate() {
         p.pair(r, r.y + 5 + n as u16, label, &value, th.ink);
     }
@@ -1193,7 +1253,7 @@ mod tests {
                 }
                 n += 1;
             }
-            assert_eq!(seen.len(), app.data.cas.len() + app.data.certs.len(), "{w}x{h}");
+            assert_eq!(seen.len(), app.data.cas.len() + app.data.certs.len() + app.data.foreign.len(), "{w}x{h}");
         }
     }
 

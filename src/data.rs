@@ -2,9 +2,10 @@
 
 use time::OffsetDateTime;
 
-use crate::api::{self, Activity, Client, Profile};
+use crate::api::{self, Activity, CaCertificate, Client, Profile};
 use crate::cli::{date, days_left, key_name};
 use crate::error::{Error, Kind, Result};
+use crate::sky::Body;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -51,12 +52,31 @@ pub struct Cert {
     pub revoked: bool,
 }
 
+/// A CA of another admin, known only because it is cross-signed with one of the account
+#[derive(Clone, Debug)]
+pub struct Foreign {
+    pub uuid: String,
+    pub name: String,
+    /// It signed one of the account's CAs, else it was signed by one
+    pub signs: bool,
+}
+
+/// A cross-signing in use: `from` vouches for `to`
+#[derive(Clone, Debug)]
+pub struct Cross {
+    pub from: Body,
+    pub to: Body,
+    pub until: String,
+}
+
 #[derive(Default)]
 pub struct Data {
     pub user: Option<Profile>,
     pub version: String,
     pub cas: Vec<Ca>,
     pub certs: Vec<Cert>,
+    pub foreign: Vec<Foreign>,
+    pub cross: Vec<Cross>,
     pub activity: Vec<Activity>,
 }
 
@@ -127,10 +147,56 @@ pub fn load(client: &Client) -> Result<Data> {
         let activity = s.spawn(|| optional(client.activity(100)));
         let version = optional(client.version())?;
         let failed = |_| Error::failed(tr!("Loading failed", "加载失败"));
-        let (cas, certs) =
-            assemble(bound.join().map_err(failed)??, managed.join().map_err(failed)??, certs.join().map_err(failed)??);
-        Ok(Data { user, version, cas, certs, activity: activity.join().map_err(failed)?? })
+        let managed = managed.join().map_err(failed)??;
+        // Some at a time: every CA has a list of its own
+        let mut signed = Vec::new();
+        for some in managed.chunks(8) {
+            let lists: Vec<_> = some
+                .iter()
+                .map(|c| c.uuid.clone())
+                .map(|uuid| s.spawn(move || client.ca_certificates(&uuid)))
+                .collect();
+            for list in lists {
+                match list.join().map_err(failed)? {
+                    Ok(list) => signed.extend(list),
+                    // Not permitted, or deleted in the meantime
+                    Err(Error { kind: Kind::Denied | Kind::NotFound, .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let (cas, certs) = assemble(bound.join().map_err(failed)??, managed, certs.join().map_err(failed)??);
+        let (foreign, cross) = cross_signings(&cas, signed);
+        Ok(Data { user, version, cas, certs, foreign, cross, activity: activity.join().map_err(failed)?? })
     })
+}
+
+/// Those in use, each once, even when both CAs belong to the account or an earlier one is still valid
+fn cross_signings(cas: &[Ca], mut signed: Vec<CaCertificate>) -> (Vec<Foreign>, Vec<Cross>) {
+    let (mut foreign, mut cross): (Vec<Foreign>, Vec<Cross>) = (Vec::new(), Vec::new());
+    signed.sort_by_key(|c| std::cmp::Reverse(c.not_after));
+    for c in signed {
+        let used = c.kind == "CROSS" && c.published && c.revoked_at.is_none();
+        if !used || c.not_after < OffsetDateTime::now_utc() {
+            continue;
+        }
+        let Some(issuer) = c.issuer_uuid else { continue };
+        let mut body = |uuid: String, name: Option<String>, signs: bool| {
+            if let Some(i) = cas.iter().position(|c| c.uuid == uuid) {
+                return Body::Ca(i);
+            }
+            let i = foreign.iter().position(|f| f.uuid == uuid).unwrap_or_else(|| {
+                foreign.push(Foreign { name: name.unwrap_or_else(|| uuid.clone()), uuid, signs });
+                foreign.len() - 1
+            });
+            Body::Foreign(i)
+        };
+        let (from, to) = (body(issuer, c.issuer_name, true), body(c.ca_uuid, c.ca_name, false));
+        if !cross.iter().any(|x| x.from == from && x.to == to) {
+            cross.push(Cross { from, to, until: date(c.not_after) });
+        }
+    }
+    (foreign, cross)
 }
 
 fn assemble(bound: Vec<api::Ca>, managed: Vec<api::Ca>, certs: Vec<api::Cert>) -> (Vec<Ca>, Vec<Cert>) {
@@ -243,6 +309,51 @@ pub fn demo() -> Data {
                 revoked: false,
             })
             .collect(),
+        foreign: vec![
+            Foreign { uuid: "f-1".into(), name: "Partner Root CA".into(), signs: true },
+            Foreign { uuid: "f-2".into(), name: "Partner Issuing CA".into(), signs: false },
+        ],
+        cross: [(Body::Ca(0), Body::Ca(1)), (Body::Foreign(0), Body::Ca(2)), (Body::Ca(1), Body::Foreign(1))]
+            .map(|(from, to)| Cross { from, to, until: "2028-01-01".into() })
+            .into(),
         activity: ["SSL_ISSUE", "LOGIN", "SOMETHING_NEW"].map(activity).into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_signings_in_use_are_shown_once() {
+        let cas = demo().cas;
+        let now = OffsetDateTime::now_utc();
+        let certificate = |from: &str, to: &str, days: i64| CaCertificate {
+            ca_uuid: to.into(),
+            ca_name: Some(format!("name of {to}")),
+            issuer_uuid: Some(from.into()),
+            issuer_name: None,
+            kind: "CROSS".into(),
+            not_after: now + time::Duration::days(days),
+            published: true,
+            revoked_at: None,
+        };
+        let (a, b) = (cas[0].uuid.as_str(), cas[1].uuid.as_str());
+        let good = certificate(a, b, 100);
+        let list = vec![
+            good.clone(),
+            certificate(a, b, 50),
+            certificate(b, "other", 9),
+            certificate(b, a, -1),
+            CaCertificate { published: false, ..certificate("hidden", a, 9) },
+            CaCertificate { revoked_at: Some(now), ..certificate("revoked", a, 9) },
+            CaCertificate { kind: "PARENT".into(), ..certificate(b, a, 9) },
+        ];
+        let (foreign, cross) = cross_signings(&cas, list);
+        assert_eq!(foreign.len(), 1);
+        assert!(foreign[0].name == "name of other" && !foreign[0].signs);
+        let pairs: Vec<_> = cross.iter().map(|c| (c.from, c.to)).collect();
+        assert_eq!(pairs, [(Body::Ca(0), Body::Ca(1)), (Body::Ca(1), Body::Foreign(0))]);
+        assert_eq!(cross[0].until, date(good.not_after), "the newer one");
     }
 }

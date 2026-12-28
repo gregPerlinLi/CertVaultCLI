@@ -1,5 +1,16 @@
 # Changelog
 
+## 4.0.0-beta.6
+
+**Added**
+
+- The trust constellation shows cross-signings of the CAs you manage: dashed arrows from the CA that signed to the one it vouches for. CAs of other admins at the far end are hollow. `x` hides and shows them
+- The details of a CA list its cross-signings with the day they end
+
+**Fixed**
+
+- After signing in for the first time, the arrow keys moved between the buttons of the header instead of the stars
+
 ## 4.0.0-beta.5
 
 **Changed**

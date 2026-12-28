@@ -71,6 +71,24 @@ pub struct Issued {
     pub not_after: OffsetDateTime,
 }
 
+/// A certificate for the key of a CA, of which there can be several: its own, earlier ones, and cross certificates
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaCertificate {
+    pub ca_uuid: String,
+    pub ca_name: Option<String>,
+    pub issuer_uuid: Option<String>,
+    pub issuer_name: Option<String>,
+    /// SELF, PARENT, EXTERNAL or CROSS
+    pub kind: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub not_after: OffsetDateTime,
+    /// Used in exported chains
+    pub published: bool,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub revoked_at: Option<OffsetDateTime>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
@@ -422,6 +440,17 @@ impl Client {
     /// CAs an admin manages
     pub fn managed_cas(&self) -> Result<Vec<Ca>> {
         self.all("/admin/cert/ca", &[])
+    }
+
+    /// Certificates of a managed CA, and the cross certificates it signed for others
+    pub fn ca_certificates(&self, uuid: &str) -> Result<Vec<CaCertificate>> {
+        #[derive(Deserialize)]
+        struct Both {
+            certificates: Vec<CaCertificate>,
+            signed: Vec<CaCertificate>,
+        }
+        let both: Both = self.get(&format!("/admin/cert/ca/{uuid}/certificates"), &[])?;
+        Ok([both.certificates, both.signed].concat())
     }
 
     pub fn activity(&self, limit: u32) -> Result<Vec<Activity>> {

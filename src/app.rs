@@ -140,6 +140,8 @@ pub enum Action {
     Issue,
     CreateCa,
     ImportCa,
+    /// Shows or hides cross-signings
+    Cross,
     Tool(usize),
     Refresh,
     Servers,
@@ -226,6 +228,8 @@ pub struct App {
     pub tool: usize,
     pub entry: usize,
     pub focus: Option<Body>,
+    /// Whether the constellation shows cross-signings
+    pub show_cross: bool,
     /// The star the left arrow key came from, so the right one goes back to it
     came_from: Option<Body>,
     pub search: String,
@@ -280,6 +284,7 @@ impl App {
             entry: 0,
             focus: None,
             came_from: None,
+            show_cross: true,
             search: String::new(),
             searching: false,
             overlay: None,
@@ -383,8 +388,13 @@ impl App {
         let focus = self.focus.and_then(|b| match b {
             Body::Ca(i) => self.data.cas.get(i).map(|c| c.uuid.clone()),
             Body::Cert(i) => self.data.certs.get(i).map(|c| c.uuid.clone()),
+            Body::Foreign(i) => self.data.foreign.get(i).map(|c| c.uuid.clone()),
         });
         let first = self.loaded.is_none();
+        if first {
+            // It was on a button to try again
+            self.ring = None;
+        }
         self.data = new;
         self.loaded = Some(Instant::now());
         self.problem = None;
@@ -392,8 +402,11 @@ impl App {
         self.first_match();
         let tree = self.ca_tree();
         self.ca = self.find_ca(ca.as_deref()).or(tree.first().map(|t| t.0)).unwrap_or(0);
-        self.focus =
-            self.find_ca(focus.as_deref()).map(Body::Ca).or_else(|| self.find_cert(focus.as_deref()).map(Body::Cert));
+        self.focus = self
+            .find_ca(focus.as_deref())
+            .map(Body::Ca)
+            .or_else(|| self.find_cert(focus.as_deref()).map(Body::Cert))
+            .or_else(|| self.data.foreign.iter().position(|c| Some(&c.uuid) == focus.as_ref()).map(Body::Foreign));
         self.entry = self.entry.min(self.data.activity.len().saturating_sub(1));
         if first && !self.splash {
             self.page_since = Instant::now();
@@ -587,6 +600,9 @@ impl App {
         for (i, p) in Page::ALL.into_iter().enumerate() {
             add(format!("{} {}", l.t("Go to", "前往"), p.title(l)), &(i + 1).to_string(), Action::Go(p));
         }
+        if self.page == Page::Dashboard && !self.data.cross.is_empty() {
+            add(l.t("Show or hide cross-signings", "显示或隐藏交叉签发").into(), "x", Action::Cross);
+        }
         add(l.t("Refresh", "刷新").into(), "F5", Action::Refresh);
         add(l.t("Switch server", "切换服务器").into(), "w", Action::Servers);
         add(l.t("Sign in to a server", "登录服务器").into(), "", Action::SignIn);
@@ -715,6 +731,11 @@ impl App {
             }
             Action::Focus(Body::Cert(i)) => self.act(Action::OpenCert(i)),
             Action::Focus(Body::Ca(i)) => self.act(Action::OpenCa(i)),
+            Action::Focus(body) => {
+                self.focus = Some(body);
+                self.toast(tr!("This CA belongs to another admin", "这个 CA 属于其他管理员，无法查看详情"), false);
+            }
+            Action::Cross => self.show_cross = !self.show_cross,
             Action::Do(verb) => self.perform(verb),
             Action::Issue => self.show_form(Form::issue(&self.data.cas)),
             Action::CreateCa => self.show_form(Form::ca_create(&self.data.cas)),
@@ -1272,6 +1293,9 @@ impl App {
             // The tools lie side by side when there is room
             KeyCode::Down if self.page == Page::Tools => self.step(self.tool_columns()),
             KeyCode::Up if self.page == Page::Tools => self.step(-self.tool_columns()),
+            KeyCode::Char('x') if self.page == Page::Dashboard && !self.data.cross.is_empty() => {
+                self.act(Action::Cross)
+            }
             KeyCode::Right if self.page == Page::Dashboard => self.star_along(true),
             KeyCode::Left if self.page == Page::Dashboard => self.star_along(false),
             KeyCode::Down | KeyCode::Right | KeyCode::Char('j') => self.step(1),
@@ -1464,6 +1488,7 @@ impl App {
         match body {
             Body::Ca(i) if self.data.cas.get(i).is_some_and(|c| c.root) => 0,
             Body::Ca(_) => 1,
+            Body::Foreign(i) => u8::from(!self.data.foreign.get(i).is_some_and(|c| c.signs)),
             Body::Cert(_) => 2,
         }
     }
@@ -1472,6 +1497,7 @@ impl App {
         let parent = match body {
             Body::Ca(i) => self.data.cas.get(i)?.parent,
             Body::Cert(i) => self.data.certs.get(i)?.ca,
+            Body::Foreign(_) => None,
         };
         parent.map(Body::Ca)
     }
@@ -1509,6 +1535,10 @@ impl App {
         let here = self.column(focus);
         let related = |b: Body| if right { self.issuer(b) == Some(focus) } else { self.issuer(focus) == Some(b) };
         let on_side = |b: Body| if right { self.column(b) > here } else { self.column(b) < here };
+        let crossed = |b: Body| {
+            let pair = if right { (focus, b) } else { (b, focus) };
+            self.show_cross && on_side(b) && self.data.cross.iter().any(|c| (c.from, c.to) == pair)
+        };
         let distance = |s: &&(Body, Rect)| (self.column(s.0).abs_diff(here), s.1.y.abs_diff(place.y));
         let next = match self.came_from.filter(|b| right && related(*b)) {
             Some(back) => Some(back),
@@ -1516,6 +1546,7 @@ impl App {
                 .iter()
                 .filter(|s| related(s.0))
                 .min_by_key(|s| s.1.y.abs_diff(place.y))
+                .or_else(|| stars.iter().filter(|s| crossed(s.0)).min_by_key(distance))
                 .or_else(|| stars.iter().filter(|s| on_side(s.0)).min_by_key(distance))
                 .map(|s| s.0),
         };
@@ -1700,6 +1731,16 @@ pub mod tests {
         let a = plain();
         let v = forms::issuers(&a.data.cas);
         assert!(!v.is_empty() && v.iter().all(|c| c.available && c.bound));
+    }
+
+    #[test]
+    fn arrows_work_right_after_the_first_loading() {
+        let mut a = plain();
+        a.loaded = None;
+        a.receive(Err(Error::failed("no answer")));
+        assert_eq!(a.focused(), Some(Action::Refresh));
+        a.receive(Ok(data::demo()));
+        assert_eq!(a.focused(), None);
     }
 
     #[test]
