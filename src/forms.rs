@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use ::time::OffsetDateTime;
 
 use crate::api::Client;
+use crate::app::Action;
 use crate::bundle::{self, Bundle};
 use crate::cli::{self, Context, Issue, Target};
 use crate::config::{Config, Credential, normalize};
@@ -158,6 +159,8 @@ pub struct Form {
     pub fields: Vec<Field>,
     /// Index of a field; after the last one comes the button
     pub focus: usize,
+    /// The button beside the field has the focus
+    pub beside: bool,
     pub error: Option<Error>,
     pub busy: Option<Busy>,
     pub browser: Option<Browser>,
@@ -605,6 +608,7 @@ impl Form {
             danger: false,
             fields,
             focus: 0,
+            beside: false,
             error: None,
             busy: None,
             browser: None,
@@ -943,6 +947,7 @@ impl Form {
     }
 
     pub fn step(&mut self, by: i32) {
+        self.beside = false;
         let len = self.fields.len() as i32 + 1;
         loop {
             self.focus = (self.focus as i32 + by).rem_euclid(len) as usize;
@@ -951,6 +956,28 @@ impl Form {
             }
         }
         self.current().into_iter().for_each(Field::refresh);
+    }
+
+    /// What the button beside the field does
+    pub fn side(&self) -> Option<Action> {
+        let f = self.fields.get(self.focus)?;
+        match f.input {
+            Input::Path { .. } => Some(Action::Browse(self.focus)),
+            _ if f.id == Id::NameValue => Some(Action::RemoveName(self.focus - 1)),
+            _ => None,
+        }
+    }
+
+    /// Like `step`, but also stops at the buttons beside the fields
+    pub fn tab(&mut self, by: i32) {
+        if by > 0 && !self.beside && self.side().is_some() {
+            self.beside = true;
+        } else if by < 0 && self.beside {
+            self.beside = false;
+        } else {
+            self.step(by);
+            self.beside = by < 0 && self.side().is_some();
+        }
     }
 
     // ---- alternative names ----
@@ -970,6 +997,7 @@ impl Form {
         self.fields.insert(at, choice(Id::NameType, String::new(), name_types()).chosen(kind));
         self.fields.insert(at + 1, text(Id::NameValue, String::new(), NAME_EXAMPLES[kind]).with(value));
         self.focus = at + 1;
+        self.beside = false;
         self.label_names();
     }
 
@@ -981,6 +1009,7 @@ impl Form {
         let first = if self.fields[n].id == Id::NameType { n } else { n - 1 };
         self.fields.drain(first..first + 2);
         self.focus = self.fields.iter().position(|f| f.id == Id::AddName).unwrap_or(0);
+        self.beside = false;
         self.label_names();
     }
 

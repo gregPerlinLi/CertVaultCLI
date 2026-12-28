@@ -238,6 +238,11 @@ pub struct App {
     selected_since: Instant,
     last_key: Instant,
     pasting: bool,
+    /// The button that has the keyboard focus on the page and in the dialog; `None` when the list or form has it
+    ring: Option<Action>,
+    dialog_ring: Option<Action>,
+    /// Buttons the Tab key goes through, filled while drawing
+    pub stops: Vec<Action>,
     /// What can be clicked, filled while drawing; later entries are on top
     pub hits: Vec<(Rect, Action)>,
     pub mouse: Option<(u16, u16)>,
@@ -283,6 +288,9 @@ impl App {
             selected_since: now,
             last_key: now,
             pasting: false,
+            ring: None,
+            dialog_ring: None,
+            stops: Vec::new(),
             hits: Vec::new(),
             mouse: None,
             quit: false,
@@ -359,6 +367,7 @@ impl App {
                     self.toast(e.message, false);
                 } else {
                     self.problem = Some(e);
+                    self.ring = Some(Action::Refresh);
                 }
                 if sign_in && self.overlay.is_none() {
                     self.act(Action::SignIn);
@@ -605,9 +614,70 @@ impl App {
         self.page_since = Instant::now();
     }
 
+    // ---- keyboard focus ----
+
+    /// The focused button of whatever is in front
+    pub fn focused(&self) -> Option<Action> {
+        if self.overlay.is_some() { self.dialog_ring } else { self.ring }
+    }
+
+    fn set_ring(&mut self, to: Option<Action>) {
+        if self.overlay.is_some() { self.dialog_ring = to } else { self.ring = to }
+    }
+
+    /// After drawing: a button that is gone cannot keep the focus
+    pub fn set_stops(&mut self, stops: Vec<Action>) {
+        if self.focused().is_some_and(|a| !stops.contains(&a)) {
+            self.set_ring(None);
+        }
+        self.stops = stops;
+    }
+
+    /// The next button; `through`: with the list between the last and the first one
+    fn cycle(&mut self, by: isize, through: bool) {
+        let len = self.stops.len() as isize;
+        if len == 0 {
+            return;
+        }
+        let at = self.focused().and_then(|a| self.stops.iter().position(|s| *s == a)).map(|i| i as isize);
+        let next = match at {
+            None if by > 0 => 0,
+            None => len - 1,
+            Some(i) => i + by,
+        };
+        let next = if (0..len).contains(&next) {
+            Some(self.stops[next as usize])
+        } else if through {
+            None
+        } else {
+            Some(self.stops[next.rem_euclid(len) as usize])
+        };
+        self.set_ring(next);
+    }
+
+    /// Keys that move between buttons or press one; `list`: arrows belong to a list until a button has the focus
+    fn button_key(&mut self, code: KeyCode, list: bool) -> bool {
+        let focused = self.focused();
+        match (code, focused) {
+            (KeyCode::Tab, _) => self.cycle(1, list),
+            (KeyCode::BackTab, _) => self.cycle(-1, list),
+            (KeyCode::Down | KeyCode::Right, f) if f.is_some() || !list => self.cycle(1, list),
+            (KeyCode::Up | KeyCode::Left, f) if f.is_some() || !list => self.cycle(-1, list),
+            (KeyCode::Enter | KeyCode::Char(' '), Some(a)) => self.act(a),
+            (KeyCode::Esc, Some(_)) if list => self.set_ring(None),
+            _ => return false,
+        }
+        true
+    }
+
     fn show(&mut self, overlay: Overlay) {
         self.overlay = Some(overlay);
         self.overlay_since = Instant::now();
+        // Something visible has the focus from the start
+        self.dialog_ring = match self.overlay {
+            Some(Overlay::Cert | Overlay::Ca) => self.verbs().first().map(|v| Action::Do(*v)),
+            _ => None,
+        };
     }
 
     fn show_form(&mut self, mut form: Form) {
@@ -619,6 +689,7 @@ impl App {
     pub fn act(&mut self, action: Action) {
         match action {
             Action::Go(page) => {
+                self.ring = None;
                 self.overlay = None;
                 self.searching = false;
                 if self.page != page {
@@ -710,12 +781,14 @@ impl App {
             Action::Field(n) => {
                 if let Some(f) = self.form() {
                     f.focus = n;
+                    f.beside = false;
                     f.current().into_iter().for_each(forms::Field::refresh);
                 }
             }
             Action::Choose(field, n) => {
                 if let Some(Overlay::Form(f)) = &mut self.overlay {
                     f.focus = field;
+                    f.beside = false;
                     match &mut f.fields[field].input {
                         Input::Choice { chosen, .. } => *chosen = n,
                         Input::Number { .. } => {
@@ -942,6 +1015,7 @@ impl App {
         if f.busy.is_some() {
             return;
         }
+        f.beside = false;
         let job = match f.plan(&self.ctx, self.client.clone(), &self.data.cas) {
             Ok(job) => job,
             Err(e) => {
@@ -957,6 +1031,7 @@ impl App {
             let _ = sender.send(Box::new(move |app: &mut App| {
                 if let Some(busy) = app.form_of(serial).and_then(|f| f.busy.as_mut()) {
                     busy.waiting = Some(waiting);
+                    app.dialog_ring = Some(Action::OpenLink);
                 }
             }));
         };
@@ -1023,6 +1098,7 @@ impl App {
                 match m.kind {
                     MouseEventKind::Down(MouseButton::Left) if self.splash => self.end_splash(),
                     MouseEventKind::Down(MouseButton::Left) => {
+                        self.ring = None;
                         if let Some(a) = self.hit(m.column, m.row) {
                             self.act(a);
                         }
@@ -1151,6 +1227,9 @@ impl App {
         if self.overlay.is_some() {
             return self.overlay_key(k.code);
         }
+        if self.searching && matches!(k.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.searching = false;
+        }
         if self.searching {
             match k.code {
                 KeyCode::Esc => {
@@ -1169,6 +1248,11 @@ impl App {
             }
             return;
         }
+        // Without data there is no list, only buttons
+        let list = self.loaded.is_some() || self.page == Page::Tools;
+        if self.button_key(k.code, list) {
+            return;
+        }
         let manages = self.page == Page::Cas && self.data.user.as_ref().is_some_and(|u| u.role > 1);
         match k.code {
             KeyCode::Char('q') => self.act(Action::Quit),
@@ -1182,11 +1266,9 @@ impl App {
             KeyCode::Char('?') => self.act(Action::Help),
             KeyCode::F(5) => self.act(Action::Refresh),
             KeyCode::Char(c @ '1'..='5') => self.act(Action::Go(Page::ALL[c as usize - '1' as usize])),
-            KeyCode::Tab | KeyCode::BackTab => {
-                let i = Page::ALL.iter().position(|&p| p == self.page).unwrap_or(0);
-                let next = if k.code == KeyCode::Tab { i + 1 } else { i + Page::ALL.len() - 1 };
-                self.act(Action::Go(Page::ALL[next % Page::ALL.len()]));
-            }
+            // The tools lie side by side when there is room
+            KeyCode::Down if self.page == Page::Tools => self.step(self.tool_columns()),
+            KeyCode::Up if self.page == Page::Tools => self.step(-self.tool_columns()),
             KeyCode::Down | KeyCode::Right | KeyCode::Char('j') => self.step(1),
             KeyCode::Up | KeyCode::Left | KeyCode::Char('k') => self.step(-1),
             KeyCode::PageDown => self.step(10),
@@ -1200,16 +1282,20 @@ impl App {
                 Page::Certs if !self.visible_certs().is_empty() => self.act(Action::OpenCert(self.cert)),
                 Page::Cas if !self.data.cas.is_empty() => self.act(Action::OpenCa(self.ca)),
                 Page::Tools => self.act(Action::Tool(self.tool)),
-                Page::Dashboard => {
-                    if let Some(b) = self.focus {
-                        self.act(Action::Focus(b));
-                    }
-                }
+                Page::Dashboard => match self.focus {
+                    Some(b) => self.act(Action::Focus(b)),
+                    None => self.step(1),
+                },
                 _ => {}
             },
             KeyCode::Char(c) => self.shortcut(c),
             _ => {}
         }
+    }
+
+    fn tool_columns(&self) -> i32 {
+        let row = |n| self.hits.iter().find(|h| h.1 == Action::Tool(n)).map(|h| h.0.y);
+        if row(0) == row(1) { 2 } else { 1 }
     }
 
     fn shortcut(&mut self, c: char) {
@@ -1221,6 +1307,31 @@ impl App {
     fn overlay_key(&mut self, code: KeyCode) {
         if self.form().is_some_and(|f| f.browser.is_some()) {
             return self.browser_key(code);
+        }
+        let only_buttons = matches!(self.overlay, Some(Overlay::Cert | Overlay::Ca)) || self.form_waits();
+        if only_buttons && self.button_key(code, false) {
+            return;
+        }
+        if let Some(f) = self.form() {
+            if f.beside {
+                match code {
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        let action = f.side();
+                        return action.into_iter().for_each(|a| self.act(a));
+                    }
+                    KeyCode::Left => {
+                        f.beside = false;
+                        return;
+                    }
+                    KeyCode::Char(_) | KeyCode::Backspace => f.beside = false,
+                    _ => {}
+                }
+            }
+            match code {
+                KeyCode::Tab => return f.tab(1),
+                KeyCode::BackTab => return f.tab(-1),
+                _ => {}
+            }
         }
         let more = self.pasting;
         if let Some(field) = self.form().and_then(Form::current) {
@@ -1306,7 +1417,15 @@ impl App {
         }
     }
 
+    fn form_waits(&self) -> bool {
+        matches!(&self.overlay, Some(Overlay::Form(f)) if f.done.is_none())
+            && self.busy().is_some_and(|b| b.waiting.is_some())
+    }
+
     fn browser_key(&mut self, code: KeyCode) {
+        if !self.stops.is_empty() && self.button_key(code, true) {
+            return;
+        }
         let Some(f) = self.form() else { return };
         let Some(b) = &mut f.browser else { return };
         match code {

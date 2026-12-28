@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.0.0-beta.4
+
+**Changed**
+
+- Everything in the interface can be reached with the keyboard: Tab and Shift+Tab go through all buttons, Enter presses the one with the focus, Esc goes back to the list. The focus is shown with brackets as well as with a color, and the last line says what Enter does
+- Tab no longer switches the page; the keys 1 to 5 do, and are shown in the navigation
+- Dialogs with details start with the focus on their first button, and the arrow keys move between the buttons
+
 ## 4.0.0-beta.3
 
 **Changed**

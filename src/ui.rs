@@ -43,6 +43,9 @@ pub struct Painter<'a> {
     pub th: Theme,
     pub lang: Lang,
     hits: Vec<(Rect, Action)>,
+    /// Buttons for the Tab key, and the one that has the focus
+    stops: Vec<(Rect, Action)>,
+    ring: Option<Action>,
     mouse: Option<(u16, u16)>,
 }
 
@@ -94,6 +97,14 @@ impl Painter<'_> {
         self.hits.push((r, a));
     }
 
+    /// The keyboard reaches this place with Tab; returns whether it is there
+    pub fn stop(&mut self, r: Rect, a: Action) -> bool {
+        if !self.stops.iter().any(|s| s.1 == a) {
+            self.stops.push((r, a));
+        }
+        self.ring == Some(a)
+    }
+
     /// A rounded panel; returns the inside
     pub fn island(&mut self, r: Rect, title: &str, bg: Rgb, line: Rgb) -> Rect {
         if r.width < 4 || r.height < 3 {
@@ -133,8 +144,10 @@ impl Painter<'_> {
     /// A button in any color
     #[allow(clippy::too_many_arguments)]
     pub fn pill(&mut self, x: u16, y: u16, label: &str, color: Rgb, primary: bool, focused: bool, a: Action) -> u16 {
-        let label = format!(" {label} ");
-        let r = Rect::new(x, y, cells(&label), 1);
+        let r = Rect::new(x, y, cells(label) + 2, 1);
+        let focused = self.stop(r, a) || focused;
+        // Brackets, because a color alone is easy to miss
+        let label = if focused { format!("[{label}]") } else { format!(" {label} ") };
         let hot = focused || self.hover(r);
         let soft = if color == self.th.accent { self.th.accent_soft } else { blend(self.th.overlay, color, 0.16) };
         let (fg, bg) = match (primary, hot) {
@@ -257,7 +270,18 @@ pub fn spinner(app: &App) -> &'static str {
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    let mut p = Painter { buf: frame.buffer_mut(), th: app.theme, lang: app.lang, hits: Vec::new(), mouse: app.mouse };
+    let mut p = Painter {
+        buf: frame.buffer_mut(),
+        th: app.theme,
+        lang: app.lang,
+        hits: Vec::new(),
+        stops: Vec::new(),
+        ring: None,
+        mouse: app.mouse,
+    };
+    if app.overlay.is_none() {
+        p.ring = app.focused();
+    }
     p.fill(area, p.th.sky);
     if area.width < 46 || area.height < 16 {
         let hint = p.lang.t("Please enlarge the window", "请放大窗口");
@@ -276,6 +300,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         p.mouse = None;
     }
     let content = shell(&mut p, area, app);
+    // The Tab key first goes to what belongs to the page, then along the header and the navigation
+    let (navigation, mut header): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut p.stops).into_iter().partition(|s| matches!(s.1, Action::Go(_) | Action::Servers));
+    header.sort_by_key(|s| s.0.x);
     match app.page {
         Page::Tools => tools(&mut p, content, app),
         _ if app.loaded.is_none() => no_data(&mut p, content, app),
@@ -289,8 +317,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         veil(p.buf, content, p.th.sky, 1.0 - shown);
     }
 
+    p.stops.extend(header.into_iter().chain(navigation));
     let mut most = 0;
     if app.overlay.is_some() {
+        p.stops.clear();
+        p.ring = app.focused();
         let shown = ease_out(app.since(app.overlay_since), 200.0);
         veil(p.buf, area, p.th.sky, 0.6 * shown);
         p.mouse = app.mouse;
@@ -298,6 +329,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let outside = if matches!(app.overlay, Some(Overlay::Form(_))) { Action::Nothing } else { Action::Close };
         p.click(area, outside);
         most = dialogs::draw(&mut p, area, app, if shown < 0.7 { 1 } else { 0 });
+        p.stops.sort_by_key(|s| (s.0.y, s.0.x));
     }
     if let Some((message, good, _)) = &app.toast {
         let (mark, color) = if *good { ("✓", p.th.success) } else { ("✗", p.th.danger) };
@@ -309,6 +341,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         p.text(inner.x, inner.y, inner.width, &text, color);
     }
     app.hits = p.hits;
+    app.set_stops(p.stops.into_iter().map(|s| s.1).collect());
     if let Some(Overlay::Show { scroll, .. }) = &mut app.overlay {
         *scroll = (*scroll).min(most);
     }
@@ -353,6 +386,7 @@ fn shell(p: &mut Painter, area: Rect, app: &App) -> Rect {
                 p.fill(r, th.accent_soft);
             }
             let label = if w >= 14 { format!("{} {}", page.icon(), page.title(p.lang)) } else { page.icon().into() };
+            let label = if p.stop(r, Action::Go(page)) { format!("[{label}]") } else { label };
             p.center(r, r.y, &label, if active { th.accent } else { th.ink_muted });
             p.click(r, Action::Go(page));
         }
@@ -368,9 +402,13 @@ fn shell(p: &mut Painter, area: Rect, app: &App) -> Rect {
                 break;
             }
             let active = app.page == page;
-            p.row_background(r, active);
-            let color = if active { th.accent } else { th.ink_muted };
-            if active {
+            let focused = p.stop(r, Action::Go(page));
+            p.row_background(r, active || focused);
+            let color = if active || focused { th.accent } else { th.ink_muted };
+            if focused {
+                p.text(r.x, r.y, 1, "[", th.accent);
+                p.right(r.right(), r.y, "]", th.accent);
+            } else if active {
                 p.text(r.x, r.y, 1, "▎", th.accent);
             }
             p.text(r.x + 2, r.y, 1, page.icon(), color);
@@ -379,6 +417,9 @@ fn shell(p: &mut Painter, area: Rect, app: &App) -> Rect {
                     let s = Style::new().fg(th.color(color));
                     if active { s.add_modifier(Modifier::BOLD) } else { s }
                 });
+            }
+            if wide {
+                p.right(r.right() - 1, r.y, &(i + 1).to_string(), th.ink_faint);
             }
             p.click(r, Action::Go(page));
         }
@@ -390,7 +431,15 @@ fn shell(p: &mut Painter, area: Rect, app: &App) -> Rect {
                 p.text(nav.x + 1, y + 1, nav.width - 1, app.ctx.role(user.role), color.unwrap_or(th.ink_muted));
             }
             p.text(nav.x + 1, y + 2, nav.width - 1, &host(app), th.ink_faint);
-            p.click(Rect::new(nav.x, y, nav.width, 3), Action::Servers);
+            let corner = Rect::new(nav.x, y, nav.width, 3);
+            // Without data the page has a button for it
+            if !offers_servers(app) && p.stop(corner, Action::Servers) {
+                for line in y..y + 3 {
+                    p.text(nav.x - 1, line, 1, "[", th.accent);
+                    p.right(nav.right() + 1, line, "]", th.accent);
+                }
+            }
+            p.click(corner, Action::Servers);
         }
         Rect::new(body.x + side + 1, body.y, body.width - side - 1, body.height)
     };
@@ -417,6 +466,10 @@ fn shell(p: &mut Painter, area: Rect, app: &App) -> Rect {
     if create {
         more.insert(0, (p.lang.t("↥ Import", "↥ 导入"), Action::ImportCa));
     }
+    if offers_servers(app) {
+        // The page has a button for it
+        more.retain(|m| m.1 != Action::Refresh);
+    }
     for (label, action) in more {
         x = x.saturating_sub(cells(label) + 3);
         if x > head.x + 16 {
@@ -424,11 +477,18 @@ fn shell(p: &mut Painter, area: Rect, app: &App) -> Rect {
         }
     }
 
+    let what = app.focused().map(|a| describe(app, a)).unwrap_or_default();
     let hints: &[(&str, &str)] = match (app.searching, app.page) {
+        _ if app.overlay.is_none() && app.focused().is_some() => &[
+            ("Enter", &what),
+            ("Tab ←→", p.lang.t("next button", "下一个按钮")),
+            ("Esc", p.lang.t("back to the list", "回到列表")),
+        ],
         (true, _) => &[("Enter", p.lang.t("done", "完成")), ("Esc", p.lang.t("clear", "清除"))],
         (_, Page::Certs) => &[
             ("↑↓", p.lang.t("select", "选择")),
             ("Enter", p.lang.t("open", "打开")),
+            ("Tab", p.lang.t("buttons", "选择按钮")),
             ("/", p.lang.t("search", "搜索")),
             ("n", p.lang.t("issue", "签发")),
             ("Ctrl+P", p.lang.t("commands", "命令")),
@@ -438,7 +498,8 @@ fn shell(p: &mut Painter, area: Rect, app: &App) -> Rect {
         _ => &[
             ("↑↓", p.lang.t("select", "选择")),
             ("Enter", p.lang.t("open", "打开")),
-            ("Tab", p.lang.t("next page", "下一页")),
+            ("Tab", p.lang.t("buttons", "选择按钮")),
+            ("1-5", p.lang.t("pages", "切换页面")),
             ("Ctrl+P", p.lang.t("commands", "命令")),
             ("?", p.lang.t("help", "帮助")),
             ("q", p.lang.t("quit", "退出")),
@@ -461,6 +522,32 @@ fn shell(p: &mut Painter, area: Rect, app: &App) -> Rect {
         p.right(area.right() - 2, area.bottom() - 1, &about, th.ink_faint);
     }
     Rect::new(main.x, main.y + 3, main.width, main.height - 3)
+}
+
+/// Whether the page is replaced by the reason why there is no data, with buttons to go on
+fn offers_servers(app: &App) -> bool {
+    app.loaded.is_none() && app.problem.is_some() && app.page != Page::Tools
+}
+
+/// What a button does, for those that only show an icon
+fn describe(app: &App, a: Action) -> String {
+    let l = app.lang;
+    match a {
+        Action::Theme => l.t("switch theme", "切换主题").into(),
+        Action::Lang => l.t("切换为中文", "switch to English").into(),
+        Action::Refresh => l.t("refresh", "刷新").into(),
+        Action::Palette => l.t("all commands", "打开命令面板").into(),
+        Action::Issue => l.t("issue a certificate", "签发证书").into(),
+        Action::CreateCa => l.t("create a CA", "创建 CA").into(),
+        Action::ImportCa => l.t("import a CA", "导入 CA").into(),
+        Action::Servers => l.t("switch server", "切换服务器").into(),
+        Action::Search => l.t("search", "搜索").into(),
+        Action::SignIn => l.t("sign in", "登录").into(),
+        Action::Go(page) => page.title(l).into(),
+        Action::Do(verb) => verb.label(l, app.ca_available()).into(),
+        Action::OpenCa(i) => app.data.cas.get(i).map_or(String::new(), |c| c.name.clone()),
+        _ => l.t("confirm", "确认").into(),
+    }
 }
 
 /// While loading, or when that failed
@@ -645,8 +732,13 @@ fn certs(p: &mut Painter, r: Rect, app: &App) {
     }
 
     let bar = Rect::new(inner.x, inner.y, inner.width, 1);
-    p.fill(bar, if app.searching { th.accent_soft } else { th.well });
-    p.text(bar.x + 1, bar.y, 1, "⌕", if app.searching { th.accent } else { th.ink_faint });
+    let active = app.searching || p.ring == Some(Action::Search);
+    p.fill(bar, if active { th.accent_soft } else { th.well });
+    p.text(bar.x + 1, bar.y, 1, "⌕", if active { th.accent } else { th.ink_faint });
+    if active && !app.searching {
+        p.text(bar.x, bar.y, 1, "[", th.accent);
+        p.right(bar.right(), bar.y, "]", th.accent);
+    }
     if app.search.is_empty() && !app.searching {
         let hint = p.lang.t("Search name, CA, owner or UUID", "搜索名称、CA、所有者或 UUID");
         p.text(bar.x + 3, bar.y, bar.width - 4, hint, th.ink_faint);
@@ -728,6 +820,8 @@ fn certs(p: &mut Painter, r: Rect, app: &App) {
             cert_details(p, inner, app);
         }
     }
+    // After the buttons for the certificate, which are needed more often
+    p.stop(bar, Action::Search);
 }
 
 fn ca_name(app: &App, ca: Option<usize>) -> &str {
@@ -821,8 +915,13 @@ pub fn cert_details(p: &mut Painter, r: Rect, app: &App) {
                 "●"
             };
             p.text(r.x + 1, y, 1, glyph, th.star_live);
-            p.text(r.x + 4, y, r.width - 4, &ca.name, th.ink_muted);
-            p.click(Rect::new(r.x, y, r.width, 1), Action::OpenCa(i));
+            let place = Rect::new(r.x, y, r.width, 1);
+            if p.stop(place, Action::OpenCa(i)) {
+                p.bold(r.x + 3, y, r.width - 3, &format!("[{}]", ca.name), th.accent);
+            } else {
+                p.text(r.x + 4, y, r.width - 4, &ca.name, th.ink_muted);
+            }
+            p.click(place, Action::OpenCa(i));
             p.text(r.x + 1, y + 1, 1, "│", th.star_link);
             y += 2;
         }
@@ -1005,6 +1104,114 @@ mod tests {
     fn fits_wide_characters() {
         assert_eq!(fit("证书工具", 5), "证书…");
         assert_eq!(fit("abc", 3), "abc");
+    }
+
+    /// What the keyboard is at now, as the actions a click could cause there
+    fn reached(app: &App) -> Vec<Action> {
+        use crate::forms::Input;
+        let mut v: Vec<Action> = app.focused().into_iter().collect();
+        match &app.overlay {
+            None if app.page == Page::Certs => v.push(Action::PickCert(app.cert)),
+            None if app.page == Page::Cas => v.push(Action::PickCa(app.ca)),
+            None if app.page == Page::Tools => v.push(Action::Tool(app.tool)),
+            None => match app.focus {
+                Some(Body::Cert(i)) => v.extend([Action::Focus(Body::Cert(i)), Action::OpenCert(i)]),
+                Some(b) => v.push(Action::Focus(b)),
+                None => {}
+            },
+            Some(Overlay::Palette { selected, .. }) => v.push(Action::Run(*selected)),
+            Some(Overlay::Servers { selected, .. }) => v.push(Action::Server(*selected)),
+            Some(Overlay::Users(u)) => v.push(Action::User(u.selected)),
+            Some(Overlay::Form(f)) => match (&f.browser, f.fields.get(f.focus)) {
+                (Some(b), _) => v.push(Action::Entry(b.selected)),
+                (_, None) => v.push(Action::Submit),
+                _ if f.beside => v.extend(f.side()),
+                (_, Some(field)) => {
+                    v.push(Action::Field(f.focus));
+                    match &field.input {
+                        Input::Choice { options, .. } => {
+                            v.extend((0..options.len()).map(|k| Action::Choose(f.focus, k)));
+                        }
+                        Input::Number { presets, .. } => {
+                            v.extend(presets.iter().map(|d| Action::Choose(f.focus, *d as usize)));
+                        }
+                        Input::Button => v.push(Action::AddName),
+                        _ => {}
+                    }
+                }
+            },
+            _ => {}
+        }
+        v
+    }
+
+    /// Whatever can be clicked can be reached with the keyboard too
+    #[test]
+    fn nothing_needs_a_mouse() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let mut states: Vec<Vec<Action>> = Page::ALL.iter().map(|p| vec![Action::Go(*p)]).collect();
+        let certs = Action::Go(Page::Certs);
+        let cas = Action::Go(Page::Cas);
+        states.extend([
+            vec![Action::Palette],
+            vec![Action::SignIn],
+            vec![Action::Issue, Action::AddName, Action::AddName],
+            vec![Action::Issue, Action::Browse(5)],
+            vec![Action::CreateCa],
+            vec![Action::ImportCa],
+            vec![Action::OpenCert(0)],
+            vec![Action::OpenCa(2)],
+            vec![Action::Servers],
+        ]);
+        states.extend((0..4).map(|n| vec![Action::Tool(n)]));
+        for verb in [Verb::Renew, Verb::Export, Verb::Comment, Verb::Revoke, Verb::Delete] {
+            states.push(vec![certs, Action::Do(verb)]);
+            states.push(vec![cas, Action::Do(verb)]);
+        }
+        let mut missing: Vec<String> = Vec::new();
+        for (w, h) in [(60, 30), (80, 24), (140, 40)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for (loaded, state) in [true, false].into_iter().flat_map(|l| states.iter().map(move |s| (l, s))) {
+                let mut app = app(Lang::En, Theme::new(Mode::Dark, Depth::TrueColor), true);
+                if !loaded {
+                    app.loaded = None;
+                    app.problem = Some(crate::error::Error::failed("x"));
+                }
+                state.iter().for_each(|a| app.act(*a));
+                let (mut clickable, mut seen) = (Vec::new(), Vec::new());
+                for code in [KeyCode::Tab, KeyCode::Esc, KeyCode::Down, KeyCode::Right] {
+                    // Changes the options of a form, and with them its fields
+                    if code == KeyCode::Right && matches!(app.overlay, Some(Overlay::Form(_))) {
+                        continue;
+                    }
+                    // Escape would close a dialog; it only leaves the buttons of a page
+                    if code == KeyCode::Esc && app.overlay.is_some() {
+                        continue;
+                    }
+                    for _ in 0..if code == KeyCode::Esc { 1 } else { 60 } {
+                        terminal.draw(|f| draw(f, &mut app)).unwrap();
+                        // Without what is covered, such as the page behind a dialog
+                        let on_top = |r: Rect| (r.x..r.right()).filter_map(|x| app.hit(x, r.y)).collect::<Vec<_>>();
+                        clickable.extend(app.hits.iter().filter(|h| on_top(h.0).contains(&h.1)).map(|h| h.1));
+                        seen.extend(reached(&app));
+                        // Tab goes through these one by one, as the first round shows
+                        if matches!(app.overlay, None | Some(Overlay::Cert | Overlay::Ca)) && code != KeyCode::Tab {
+                            seen.extend(app.stops.iter().copied());
+                        }
+                        app.handle(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+                    }
+                }
+                // Escape is the key for these
+                clickable.retain(|a| !matches!(a, Action::Close | Action::Nothing));
+                for a in clickable.into_iter().filter(|a| !seen.contains(a)) {
+                    let text = format!("{a:?} in {state:?} at {w}x{h}, loaded: {loaded}");
+                    if !missing.contains(&text) {
+                        missing.push(text);
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "only with a mouse:\n{}", missing.join("\n"));
     }
 
     /// Every page and dialog in every size, language and theme: nothing may panic

@@ -59,11 +59,13 @@ pub fn draw(p: &mut Painter, area: Rect, app: &App, lift: u16) -> usize {
         Some(Overlay::Palette { query, selected }) => palette(p, area, app, query, *selected, lift),
         Some(Overlay::Form(f)) => form(p, area, app, f, lift),
         Some(Overlay::Cert) => {
-            let r = dialog(p, area, 72, 30, p.lang.t("Certificate", "证书"), lift);
+            let r = dialog(p, area, 72, 32, p.lang.t("Certificate", "证书"), lift);
+            let r = button_hint(p, r);
             cert_details(p, r, app);
         }
         Some(Overlay::Ca) => {
-            let r = dialog(p, area, 72, 20, p.lang.t("Certificate authority", "CA 证书"), lift);
+            let r = dialog(p, area, 72, 22, p.lang.t("Certificate authority", "CA 证书"), lift);
+            let r = button_hint(p, r);
             ca_details(p, r, app);
         }
         Some(Overlay::Users(u)) => users(p, area, app, u, lift),
@@ -75,6 +77,14 @@ pub fn draw(p: &mut Painter, area: Rect, app: &App, lift: u16) -> usize {
         None => {}
     }
     0
+}
+
+/// The keys of a dialog with buttons on its last line; returns the rest
+fn button_hint(p: &mut Painter, r: Rect) -> Rect {
+    let hint =
+        p.lang.t("Tab or arrows choose · Enter confirm · Esc close", "Tab 或方向键 选择 · Enter 确认 · Esc 关闭");
+    p.text(r.x, r.bottom().saturating_sub(1), r.width, hint, p.th.ink_faint);
+    Rect { height: r.height.saturating_sub(2), ..r }
 }
 
 /// A dialog in the middle; `lift` starts it a row lower
@@ -178,7 +188,7 @@ fn form(p: &mut Painter, area: Rect, app: &App, f: &Form, lift: u16) {
         if f.fields[n].id == Id::NameType {
             name(p, place, f, n);
         } else {
-            field(p, place, &f.fields[n], n, f.focus == n);
+            field(p, place, &f.fields[n], n, f.focus == n, f.beside);
         }
         y += gap;
     }
@@ -196,6 +206,15 @@ fn form(p: &mut Painter, area: Rect, app: &App, f: &Form, lift: u16) {
     let x = r.right() - cells(&f.submit) - 2;
     p.pill(x, y, &f.submit, color, true, f.focus >= f.fields.len(), Action::Submit);
     let hint = match f.fields.get(f.focus).map(|f| &f.input) {
+        Some(Input::Path { .. }) if f.beside => {
+            p.lang.t("Enter browse · Tab next · Esc cancel", "Enter 浏览文件 · Tab 下一项 · Esc 取消")
+        }
+        Some(_) if f.beside => {
+            p.lang.t("Enter remove this name · Tab next", "Enter 删除此名称 · Tab 下一项 · Esc 取消")
+        }
+        Some(Input::Choice { .. }) if f.fields[f.focus].id == Id::NameType => {
+            p.lang.t("←→ change the type · Tab next · Esc cancel", "←→ 切换类型 · Tab 下一项 · Esc 取消")
+        }
         Some(Input::Choice { .. }) => p.lang.t("←→ choose · Tab next · Esc cancel", "←→ 选择 · Tab 下一项 · Esc 取消"),
         Some(Input::Number { .. }) => {
             p.lang.t("Type the days, or ←→ · Tab next · Esc cancel", "直接输入天数，或按 ←→ · Tab 下一项 · Esc 取消")
@@ -213,7 +232,7 @@ fn form(p: &mut Painter, area: Rect, app: &App, f: &Form, lift: u16) {
     p.text(r.x, y, x.saturating_sub(r.x + 1), hint, th.ink_faint);
 }
 
-fn field(p: &mut Painter, r: Rect, f: &Field, n: usize, focused: bool) {
+fn field(p: &mut Painter, r: Rect, f: &Field, n: usize, focused: bool, beside: bool) {
     let th = p.th;
     let y = r.y;
     let label = if f.required { format!("{} *", f.label) } else { f.label.clone() };
@@ -232,9 +251,9 @@ fn field(p: &mut Painter, r: Rect, f: &Field, n: usize, focused: bool) {
     let Input::Choice { options, chosen } = &f.input else {
         let browse = matches!(f.input, Input::Path { .. });
         let w = if browse { w - 4 } else { w };
-        text_field(p, Rect::new(x, y, w, 1), f, n, focused);
+        text_field(p, Rect::new(x, y, w, 1), f, n, focused && !beside);
         if browse {
-            p.button(x + w + 1, y, "…", false, false, Action::Browse(n));
+            p.button(x + w + 1, y, "…", false, focused && beside, Action::Browse(n));
         }
         return;
     };
@@ -292,8 +311,9 @@ fn number(p: &mut Painter, r: Rect, f: &Field, presets: &[u32], n: usize, focuse
 fn name(p: &mut Painter, r: Rect, form: &Form, n: usize) {
     let th = p.th;
     let (kind, value) = (&form.fields[n], &form.fields[n + 1]);
-    let (on_type, on_value) = (form.focus == n, form.focus == n + 1);
-    p.text(r.x, r.y, LABEL - 1, &kind.label, if on_type || on_value { th.accent } else { th.ink_muted });
+    let (on_type, on_value) = (form.focus == n, form.focus == n + 1 && !form.beside);
+    let on_remove = form.focus == n + 1 && form.beside;
+    p.text(r.x, r.y, LABEL - 1, &kind.label, if on_type || on_value || on_remove { th.accent } else { th.ink_muted });
     let x = r.x + LABEL;
     let Input::Choice { options, chosen } = &kind.input else { return };
     if on_type {
@@ -309,7 +329,7 @@ fn name(p: &mut Painter, r: Rect, form: &Form, n: usize) {
         p.fill(field, th.well);
         p.text(field.x + 1, r.y, field.width - 2, &format!("✗ {}", value.text), th.danger);
     }
-    p.pill(field.right() + 1, r.y, "×", th.danger, false, false, Action::RemoveName(n));
+    p.pill(field.right() + 1, r.y, "×", th.danger, false, on_remove, Action::RemoveName(n));
 }
 
 fn text_field(p: &mut Painter, r: Rect, f: &Field, n: usize, focused: bool) {
@@ -372,7 +392,7 @@ fn browser(p: &mut Painter, r: Rect, b: &Browser) {
         p.button(end, y, label, true, false, Action::TakeDirectory);
     }
     let hint = if b.directory {
-        p.lang.t("Enter open · ← up · Space use this", "Enter 打开 · ← 上级 · 空格 使用此目录")
+        p.lang.t("Enter open · ← up · Tab use this directory", "Enter 打开 · ← 上级 · Tab 使用此目录")
     } else {
         p.lang.t("Enter open · ← up · Esc back", "Enter 打开 · ← 上级 · Esc 返回")
     };
@@ -589,8 +609,8 @@ fn help(p: &mut Painter, area: Rect, lift: u16) {
     let keys = [
         ("Ctrl+P", p.lang.t("Command palette: everything", "命令面板：所有操作")),
         ("1 – 5", p.lang.t("Go to a page", "切换页面")),
-        ("Tab", p.lang.t("Next page or field", "下一页或下一项")),
-        ("↑ ↓", p.lang.t("Move the selection", "移动选择")),
+        ("Tab", p.lang.t("Next button or field, Shift+Tab back", "下一个按钮或输入项，Shift+Tab 返回")),
+        ("↑↓ ←→", p.lang.t("Move in the list, choose an option", "在列表中移动，切换选项")),
         ("Enter", p.lang.t("Open or confirm", "打开或确认")),
         ("Esc", p.lang.t("Close or clear", "关闭或清除")),
         ("", ""),
