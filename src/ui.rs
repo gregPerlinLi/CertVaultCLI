@@ -1070,14 +1070,17 @@ pub fn ca_details(p: &mut Painter, r: Rect, app: &App) {
         (p.lang.t("Signed", "已签发"), signed),
         ("UUID", c.uuid.clone()),
     ];
+    // A long name is cut, not the date
+    let room = r.width.saturating_sub(12);
     for x in &app.data.cross {
         let until = &x.until;
+        let name = |body| fit(body_name(app, body), room.saturating_sub(22).max(8));
         if x.to == Body::Ca(app.ca) {
-            let by = body_name(app, x.from);
-            rows.push((p.lang.t("Cross", "交叉签发"), tr!("⇠ {until} by {by}", "⇠ {until} 由 {by}")));
+            let by = name(x.from);
+            rows.push((p.lang.t("Cross", "交叉签发"), tr!("⇠ by {by}, to {until}", "⇠ 由 {by}，至 {until}")));
         } else if x.from == Body::Ca(app.ca) {
-            let to = body_name(app, x.to);
-            rows.push((p.lang.t("Cross", "交叉签发"), tr!("⇢ {until} for {to}", "⇢ {until} 为 {to}")));
+            let to = name(x.to);
+            rows.push((p.lang.t("Cross", "交叉签发"), tr!("⇢ for {to}, to {until}", "⇢ 为 {to}，至 {until}")));
         }
     }
     for (n, (label, value)) in rows.into_iter().enumerate() {
