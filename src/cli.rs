@@ -23,6 +23,7 @@ use crate::formats::{self, Content, Format};
 use crate::login;
 use crate::renew::{self, Renew};
 use crate::seal::Recipient;
+use crate::skill::{self, SkillCommand};
 use crate::style::{self, Cell, Tone, cell, print as out};
 use crate::tool::{self, ToolCommand};
 use crate::x509;
@@ -52,6 +53,9 @@ pub enum Command {
     /// Private key requests waiting for approval in the web UI
     #[command(subcommand)]
     Request(RequestCommand),
+    /// Teach AI agents to use cvcli
+    #[command(subcommand)]
+    Skill(SkillCommand),
     /// Your recent operations
     Audit {
         /// How many
@@ -333,6 +337,7 @@ pub fn run(ctx: &Context, command: Command) -> Result<()> {
             ctx.done(json!({"request": id, "status": "CANCELLED"}), ctx.t("Request cancelled", "请求已取消"));
             Ok(())
         }
+        Command::Skill(c) => skill::run(ctx, c),
         Command::Audit { limit } => audit(ctx, limit),
         Command::Completion { shell, install } => complete(ctx, shell, install),
     }

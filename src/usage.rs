@@ -65,10 +65,17 @@ const EXAMPLES: &[(&str, &[&str])] = &[
     ("cvcli renew schedule", &["cvcli renew schedule", "cvcli renew schedule --cron"]),
     ("cvcli request wait", &["cvcli request wait 3885be11-4084-4538-9fa0-70ffe4c4cbe0"]),
     ("cvcli request cancel", &["cvcli request cancel 3885be11-4084-4538-9fa0-70ffe4c4cbe0"]),
+    ("cvcli skill", &["cvcli skill install"]),
+    ("cvcli skill install", &["cvcli skill install", "cvcli skill install --project"]),
     ("cvcli completion", &["cvcli completion --install", "cvcli completion zsh"]),
 ];
 
 const ZH: &[(&str, &str)] = &[
+    ("Teach AI agents to use cvcli", "让 AI 助手学会使用 cvcli"),
+    ("Install the skill for OpenCode, Claude Code, Codex and others", "为 OpenCode、Claude Code、Codex 等安装技能"),
+    ("Only for the project in the current directory", "只安装到当前目录的项目"),
+    ("Directory with skills, for other agents", "存放技能的目录，用于其他 AI 助手"),
+    ("Print the skill", "输出技能内容"),
     ("Tools for certificate files; nothing is sent to the server", "证书文件工具，不会向服务器发送任何内容"),
     ("Renew the certificates managed on this computer", "续期这台电脑上托管的证书"),
     ("Create a root CA, or an intermediate CA with --parent", "创建根 CA；加上 --parent 则创建中间 CA"),

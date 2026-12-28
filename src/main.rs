@@ -21,6 +21,7 @@ mod login;
 mod logo;
 mod renew;
 mod seal;
+mod skill;
 mod sky;
 mod style;
 mod theme;
