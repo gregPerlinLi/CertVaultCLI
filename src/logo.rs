@@ -18,9 +18,8 @@ fn curve(out: &mut Vec<Point>, a: Point, b: Point, c: Point) {
     for i in 1..=16 {
         let t = i as f32 / 16.0;
         let u = 1.0 - t;
-        let at = |p: f32, a: f32, b: f32, c: f32| {
-            u * u * u * p + 3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t * c
-        };
+        let at =
+            |p: f32, a: f32, b: f32, c: f32| u * u * u * p + 3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t * c;
         out.push((at(p.0, a.0, b.0, c.0), at(p.1, a.1, b.1, c.1)));
     }
 }
@@ -52,9 +51,8 @@ fn hole() -> Vec<Point> {
         .collect()
 }
 
-const FOLD: [Point; 8] = [
-    (18.7, 12.0), (17.6, 16.3), (15.6, 19.5), (12.7, 22.4), (9.0, 24.0), (5.8, 19.6), (5.8, 6.0), (13.7, 6.0),
-];
+const FOLD: [Point; 8] =
+    [(18.7, 12.0), (17.6, 16.3), (15.6, 19.5), (12.7, 22.4), (9.0, 24.0), (5.8, 19.6), (5.8, 6.0), (13.7, 6.0)];
 
 fn inside(shape: &[Point], (x, y): Point) -> bool {
     let mut hit = false;

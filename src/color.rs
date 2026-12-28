@@ -6,6 +6,17 @@ fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_default()
 }
 
+/// Without asking the terminal, for commands
+pub fn from_env() -> Depth {
+    if !env("NO_COLOR").is_empty() || env("TERM") == "dumb" {
+        Depth::Mono
+    } else if cfg!(windows) || known(&env("COLORTERM"), &env("TERM"), &env("LC_TERMINAL")) {
+        Depth::TrueColor
+    } else {
+        Depth::Ansi256
+    }
+}
+
 /// Call this in raw mode and before reading events: it may ask the terminal, which answers on the input.
 pub fn detect() -> Depth {
     if !env("NO_COLOR").is_empty() {

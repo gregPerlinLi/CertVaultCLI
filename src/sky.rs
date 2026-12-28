@@ -32,7 +32,10 @@ impl Dots {
     /// `over`: also replace what is already drawn there
     pub fn paint(&self, buf: &mut Buffer, th: &Theme, over: bool) {
         for (i, &(bits, color)) in self.cells.iter().enumerate() {
-            let at = (self.area.x + (i % self.area.width as usize) as u16, self.area.y + (i / self.area.width as usize) as u16);
+            let at = (
+                self.area.x + (i % self.area.width as usize) as u16,
+                self.area.y + (i / self.area.width as usize) as u16,
+            );
             if let Some(cell) = buf.cell_mut(at) {
                 if bits != 0 && (over || cell.symbol() == " ") {
                     let glyph = char::from_u32(0x2800 + bits as u32).unwrap_or(' ');

@@ -72,7 +72,14 @@ pub fn uuid(seed: &str) -> String {
     let part = |salt: u32| (noise(seed, salt) * 9999.0) as u32 * 6 + 4096;
     format!(
         "{:04x}{:04x}-{:04x}-4{:03x}-a{:03x}-{:04x}{:04x}{:04x}",
-        part(1), part(2), part(3), part(4) & 0xfff, part(5) & 0xfff, part(6), part(7), part(8)
+        part(1),
+        part(2),
+        part(3),
+        part(4) & 0xfff,
+        part(5) & 0xfff,
+        part(6),
+        part(7),
+        part(8)
     )
 }
 

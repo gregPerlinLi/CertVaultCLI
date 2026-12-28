@@ -15,7 +15,7 @@ use crate::theme::{Theme, blend};
 type Rgb = (u8, u8, u8);
 
 /// Cuts to a width in cells; Chinese characters take two
-fn fit(s: &str, width: u16) -> String {
+pub fn fit(s: &str, width: u16) -> String {
     if s.width() <= width as usize {
         return s.to_string();
     }
@@ -435,11 +435,8 @@ fn dashboard(p: &mut Painter, r: Rect, app: &App) {
     let inner = p.island(left, p.lang.t("Trust constellation", "信任星图"), th.well, th.hairline);
     if inner.height >= 5 {
         let map = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 3);
-        let heads = [
-            p.lang.t("ROOTS", "根 CA"),
-            p.lang.t("INTERMEDIATES", "中间 CA"),
-            p.lang.t("CERTIFICATES", "SSL 证书"),
-        ];
+        let heads =
+            [p.lang.t("ROOTS", "根 CA"), p.lang.t("INTERMEDIATES", "中间 CA"), p.lang.t("CERTIFICATES", "SSL 证书")];
         p.text(inner.x, inner.y, inner.width / 3, heads[0], th.ink_faint);
         p.center(inner, inner.y, heads[1], th.ink_faint);
         p.right(inner.right(), inner.y, heads[2], th.ink_faint);
@@ -660,7 +657,13 @@ fn cert_details(p: &mut Painter, r: Rect, app: &App, i: usize) {
         p.text(r.x, y, r.width, p.lang.t("CHAIN OF TRUST", "信任链"), th.ink_faint);
         y += 1;
         for (n, &ca) in chain.iter().rev().enumerate() {
-            let glyph = if n == 0 { "◉" } else if n + 1 == chain.len() { "◆" } else { "●" };
+            let glyph = if n == 0 {
+                "◉"
+            } else if n + 1 == chain.len() {
+                "◆"
+            } else {
+                "●"
+            };
             p.text(r.x + 1, y, 1, glyph, th.star_live);
             p.text(r.x + 4, y, r.width - 4, &app.cas[ca].name, th.ink_muted);
             p.text(r.x + 1, y + 1, 1, "│", th.star_link);
@@ -719,7 +722,8 @@ fn authorities(p: &mut Painter, r: Rect, app: &App) {
         let status = format!("● {} · {}", p.phase_name(c.phase()), p.days(c.days));
         p.text(inner.x, inner.y + 2, inner.width, &status, color);
         p.meter(inner.x, inner.y + 3, inner.width, c.days as f32 / c.validity as f32, color);
-        let parent = c.parent.map_or(p.lang.t("Self-signed root", "自签名根 CA").into(), |i| app.cas[i].name.clone());
+        let parent =
+            c.parent.map_or(p.lang.t("Self-signed root", "自签名根 CA").into(), |i| app.cas[i].name.clone());
         let signed = app.certs.iter().filter(|k| k.ca == app.ca).count().to_string();
         for (n, (label, value)) in [
             (p.lang.t("Issuer", "签发者"), parent),
@@ -738,9 +742,17 @@ fn authorities(p: &mut Painter, r: Rect, app: &App) {
 fn tools(p: &mut Painter, r: Rect) {
     let th = p.th;
     let cards = [
-        ("⌕", p.lang.t("Inspect", "解析证书"), p.lang.t("Read a certificate, CSR or PFX", "查看证书、CSR 或 PFX 的内容")),
+        (
+            "⌕",
+            p.lang.t("Inspect", "解析证书"),
+            p.lang.t("Read a certificate, CSR or PFX", "查看证书、CSR 或 PFX 的内容"),
+        ),
         ("⛓", p.lang.t("Check a chain", "检查证书链"), p.lang.t("Order and verify a chain", "排序并验证证书链")),
-        ("⚿", p.lang.t("Check a private key", "检查私钥"), p.lang.t("Does it match the certificate?", "是否与证书匹配")),
+        (
+            "⚿",
+            p.lang.t("Check a private key", "检查私钥"),
+            p.lang.t("Does it match the certificate?", "是否与证书匹配"),
+        ),
         ("⇄", p.lang.t("Convert", "格式转换"), "PEM · DER · PFX"),
     ];
     let columns = if r.width >= 76 { 2 } else { 1 };
@@ -995,16 +1007,13 @@ mod tests {
     /// Every page and dialog in every size, language and theme: nothing may panic
     #[test]
     fn draws_at_any_size() {
-        let overlays = [
-            None,
-            Some(Action::Palette),
-            Some(Action::Issue),
-            Some(Action::OpenCert(0)),
-            Some(Action::Help),
-        ];
+        let overlays =
+            [None, Some(Action::Palette), Some(Action::Issue), Some(Action::OpenCert(0)), Some(Action::Help)];
         for (w, h) in [(10, 4), (46, 16), (71, 20), (80, 24), (104, 30), (140, 40), (240, 70)] {
             for lang in [Lang::En, Lang::Zh] {
-                for (mode, depth) in [(Mode::Dark, Depth::TrueColor), (Mode::Light, Depth::Ansi256), (Mode::Dark, Depth::Mono)] {
+                for (mode, depth) in
+                    [(Mode::Dark, Depth::TrueColor), (Mode::Light, Depth::Ansi256), (Mode::Dark, Depth::Mono)]
+                {
                     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
                     let mut app = App::new(lang, Theme::new(mode, depth), true);
                     app.focus = Some(Body::Cert(0));

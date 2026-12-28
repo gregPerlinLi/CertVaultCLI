@@ -23,7 +23,7 @@ pub struct Info {
 }
 
 fn invalid() -> Error {
-    Error::failed("Not a valid certificate")
+    Error::failed(tr!("Not a valid certificate", "不是有效的证书"))
 }
 
 /// The first certificate of a PEM text

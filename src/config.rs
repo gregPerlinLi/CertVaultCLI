@@ -60,7 +60,9 @@ pub fn dir() -> Result<PathBuf> {
     } else {
         var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|h| h.join(".config")))
     };
-    base.map(|b| b.join("cvcli")).ok_or_else(|| Error::failed("No home directory; set CVCLI_CONFIG_DIR"))
+    base.map(|b| b.join("cvcli")).ok_or_else(|| {
+        Error::failed(tr!("No home directory; set CVCLI_CONFIG_DIR", "找不到主目录，请设置 CVCLI_CONFIG_DIR"))
+    })
 }
 
 /// `None` when the file does not exist
@@ -94,7 +96,8 @@ impl Config {
     /// The server to use: a name, a URL, or the current one
     pub fn server(&self, wanted: Option<&str>) -> Result<Server> {
         let Some(name) = wanted.or(self.current.as_deref()) else {
-            return Err(Error::new(Kind::SignIn, "No server is set up. Sign in with: cvcli login <address>"));
+            return Err(Error::new(Kind::SignIn, tr!("No server is set up yet", "还没有添加服务器"))
+                .hint(tr!("Sign in first: `cvcli login <address>`", "请先登录：`cvcli login <服务器地址>`")));
         };
         if let Some(server) = self.servers.get(name) {
             return Ok(server.clone());
@@ -102,7 +105,16 @@ impl Config {
         if name.contains("://") {
             return Ok(Server { url: normalize(name)? });
         }
-        Err(Error::new(Kind::NotFound, format!("There is no server named {name}. See: cvcli server list")))
+        Err(self.unknown(name))
+    }
+
+    pub fn unknown(&self, name: &str) -> Error {
+        let near = crate::style::similar(name, self.servers.keys().map(String::as_str));
+        let hint = match near {
+            Some(near) => tr!("Did you mean `{near}`?", "你是不是想找 `{near}`？"),
+            None => tr!("All servers: `cvcli server list`", "查看所有服务器：`cvcli server list`"),
+        };
+        Error::new(Kind::NotFound, tr!("There is no server named \"{name}\"", "没有名为“{name}”的服务器")).hint(hint)
     }
 
     /// Adds a server and makes it the current one; the name defaults to the host
@@ -134,12 +146,19 @@ pub fn normalize(url: &str) -> Result<String> {
     let port = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
     let name = host.rsplit_once(':').filter(|(_, p)| port(p)).map_or(host, |(h, _)| h);
     if name.is_empty() || name.ends_with(':') || host.contains(['@', '?', '#', ' ']) || rest != host {
-        return Err(Error::new(Kind::Usage, format!("Not the address of a server: {url}")));
+        return Err(Error::new(
+            Kind::Usage,
+            tr!("Not the address of a server: {url}", "这不是有效的服务器地址：{url}"),
+        ));
     }
     match scheme {
         "https" => Ok(url),
         "http" if matches!(name, "localhost" | "127.0.0.1" | "[::1]") => Ok(url),
-        _ => Err(Error::new(Kind::Usage, "The address must start with https:// (http only for localhost)")),
+        _ => Err(Error::new(Kind::Usage, tr!("The address must start with https://", "地址必须以 https:// 开头"))
+            .hint(tr!(
+                "Plain http would send your credentials unprotected; it is only allowed for localhost",
+                "http 会明文传输凭据，只能用于 localhost"
+            ))),
     }
 }
 
@@ -201,7 +220,8 @@ mod tests {
         assert_eq!(normalize("vault.example.com/").unwrap(), "https://vault.example.com");
         assert_eq!(normalize("http://127.0.0.1:1888").unwrap(), "http://127.0.0.1:1888");
         assert_eq!(normalize("http://[::1]:1888").unwrap(), "http://[::1]:1888");
-        for bad in ["http://vault.example.com", "https://", "ftp://x", "https://a.example/path", "https://u@a.example"] {
+        for bad in ["http://vault.example.com", "https://", "ftp://x", "https://a.example/path", "https://u@a.example"]
+        {
             assert!(normalize(bad).is_err(), "{bad}");
         }
     }

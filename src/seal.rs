@@ -72,7 +72,7 @@ impl Recipient {
 }
 
 fn broken() -> Error {
-    Error::failed("The private key could not be decrypted")
+    Error::failed(tr!("The private key could not be decrypted", "私钥解密失败"))
 }
 
 #[cfg(test)]
@@ -83,7 +83,8 @@ mod tests {
     fn seal(to: &Recipient, aad: &str, plain: &[u8]) -> (String, String) {
         let public = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(&to.public).unwrap();
         let (enc, mut context) =
-            hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>(&OpModeS::Base, &public, INFO).unwrap();
+            hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>(&OpModeS::Base, &public, INFO)
+                .unwrap();
         (STANDARD.encode(enc.to_bytes()), STANDARD.encode(context.seal(plain, aad.as_bytes()).unwrap()))
     }
 

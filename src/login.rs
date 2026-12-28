@@ -90,7 +90,7 @@ fn wait(listener: &TcpListener, state: &str) -> Result<String> {
             return answer;
         }
     }
-    Err(Error::new(Kind::NotApproved, "Nobody signed in within 10 minutes"))
+    Err(Error::new(Kind::NotApproved, tr!("Nobody signed in within 10 minutes", "10 分钟内没有完成登录")))
 }
 
 /// `None` for requests that are not the answer, such as the icon of the page
@@ -101,8 +101,13 @@ fn callback(mut stream: TcpStream, state: &str) -> Option<Result<String>> {
     BufReader::new(&stream).read_line(&mut line).ok()?;
     let answer = parse_callback(&line, state);
     let (status, text) = match &answer {
-        Some(Ok(_)) => ("200 OK", "You are signed in to the CertVault CLI. You can close this page.<br>已登录 CertVault CLI，可以关闭此页面。"),
-        Some(Err(_)) => ("200 OK", "The sign-in was not completed. Go back to the terminal.<br>登录未完成，请回到终端查看。"),
+        Some(Ok(_)) => (
+            "200 OK",
+            "You are signed in to the CertVault CLI. You can close this page.<br>已登录 CertVault CLI，可以关闭此页面。",
+        ),
+        Some(Err(_)) => {
+            ("200 OK", "The sign-in was not completed. Go back to the terminal.<br>登录未完成，请回到终端查看。")
+        }
         None => ("404 Not Found", ""),
     };
     let page = format!(
@@ -160,11 +165,11 @@ pub fn device(client: &Client, show: impl FnOnce(&Device)) -> Result<Credential>
 
 fn refused(code: &str) -> Error {
     let message = match code {
-        "access_denied" => "The sign-in was refused".into(),
-        "expired_token" => "The code has expired. Try again".into(),
-        other => format!("The sign-in failed: {other}"),
+        "access_denied" => tr!("The sign-in was refused", "登录被拒绝"),
+        "expired_token" => tr!("The code has expired", "代码已过期"),
+        other => tr!("The sign-in failed: {other}", "登录失败：{other}"),
     };
-    Error::new(Kind::NotApproved, message)
+    Error::new(Kind::NotApproved, message).hint(tr!("Try again: `cvcli login`", "重新登录：`cvcli login`"))
 }
 
 #[cfg(test)]

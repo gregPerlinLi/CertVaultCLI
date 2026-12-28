@@ -12,8 +12,10 @@ use time::OffsetDateTime;
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
 
+use crate::completion;
 use crate::config::{self, Credential};
 use crate::error::{Error, Kind, Result};
+use crate::lang::server_message;
 use crate::seal::Recipient;
 
 pub const CLIENT_ID: &str = "certvault-cli";
@@ -174,12 +176,71 @@ fn agent() -> Agent {
 }
 
 fn network(e: ureq::Error) -> Error {
-    Error::new(Kind::Network, format!("The server cannot be reached: {e}"))
+    let detail = e.to_string();
+    let lower = detail.to_lowercase();
+    let (message, hint) = if lower.contains("certificate") || lower.contains("unknownissuer") {
+        (
+            tr!("The certificate of the server is not trusted", "服务器的证书不受信任"),
+            tr!(
+                "If it was issued by a private CA, install its root certificate on this computer",
+                "如果它由私有 CA 签发，请先在这台电脑上安装对应的根证书"
+            ),
+        )
+    } else if matches!(e, ureq::Error::HostNotFound) || lower.contains("lookup") || lower.contains("resolve") {
+        (
+            tr!("The server name was not found", "找不到这台服务器"),
+            tr!("Check the address: `cvcli server list`", "请检查地址是否正确：`cvcli server list`"),
+        )
+    } else if matches!(e, ureq::Error::Timeout(_)) {
+        (
+            tr!("The server does not answer", "服务器没有响应"),
+            tr!("Check the network and try again", "请检查网络后重试"),
+        )
+    } else {
+        (
+            tr!("The server cannot be reached", "无法连接服务器"),
+            tr!("Check the network and whether the server is running", "请检查网络，以及服务器是否在运行"),
+        )
+    };
+    Error::new(Kind::Network, format!("{message}\n{detail}")).hint(hint)
+}
+
+fn unexpected(detail: impl std::fmt::Display) -> Error {
+    Error::failed(tr!("The server sent something unexpected", "服务器返回了无法识别的内容") + &format!("\n{detail}"))
+}
+
+fn sign_in_again(message: String) -> Error {
+    Error::new(Kind::SignIn, message).hint(tr!("Sign in: `cvcli login`", "重新登录：`cvcli login`"))
+}
+
+/// A refusal names the missing permission; say where to get it
+fn denied(message: &str) -> Error {
+    let missing = message.split_once(" the ").and_then(|(_, r)| r.split_once(" permission")).map(|(p, _)| p);
+    let permission = match missing {
+        Some(p) if !p.contains(' ') => p,
+        _ => return Error::new(Kind::Denied, crate::lang::server_message(message)),
+    };
+    if message.starts_with("The API token") {
+        Error::new(
+            Kind::Denied,
+            tr!("The API token does not have the {permission} permission", "API 令牌没有 {permission} 权限"),
+        )
+        .hint(tr!(
+            "Add it in the web UI: My account → API & integrations",
+            "在网页的“我的账户 → API 与集成”中为令牌添加这项权限"
+        ))
+    } else {
+        Error::new(
+            Kind::Denied,
+            tr!("You did not grant the {permission} permission when signing in", "登录时没有授予 {permission} 权限"),
+        )
+        .hint(tr!("Sign in again and grant it: `cvcli login`", "重新登录并勾选这项权限：`cvcli login`"))
+    }
 }
 
 pub fn decode(base64: &str) -> Result<Vec<u8>> {
     let clean: String = base64.split_whitespace().collect();
-    STANDARD.decode(clean).map_err(|_| Error::failed("The server sent something unexpected"))
+    STANDARD.decode(clean).map_err(unexpected)
 }
 
 impl Client {
@@ -188,12 +249,23 @@ impl Client {
     }
 
     /// A form post to an OAuth endpoint: the answer, or the error code
-    pub fn oauth<T: DeserializeOwned>(&self, path: &str, form: &[(&str, &str)]) -> Result<std::result::Result<T, String>> {
+    pub fn oauth<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        form: &[(&str, &str)],
+    ) -> Result<std::result::Result<T, String>> {
         let mut response =
             self.agent.post(format!("{}{path}", self.url)).send_form(form.iter().copied()).map_err(network)?;
         let status = response.status().as_u16();
         let body: Value = response.body_mut().read_json().map_err(|_| {
-            Error::failed(format!("The server does not offer browser sign-in (status {status}). Use an API token"))
+            Error::failed(tr!(
+                "The server does not offer browser sign-in (status {status})",
+                "服务器没有开启浏览器登录（状态码 {status}）"
+            ))
+            .hint(tr!(
+                "Use an API token instead: `cvcli login --token-stdin`",
+                "请改用 API 令牌：`cvcli login --token-stdin`"
+            ))
         })?;
         if status == 200 {
             return serde_json::from_value(body).map(Ok).map_err(|e| Error::failed(e.to_string()));
@@ -205,11 +277,16 @@ impl Client {
         matches!(&*self.credential.lock().expect("no panic while refreshing"), Some(Credential::Token { .. }))
     }
 
+    /// Signed in on this computer, not with a token from the environment
+    pub fn stores(&self) -> bool {
+        self.stored
+    }
+
     fn bearer(&self) -> Result<String> {
         let mut current = self.credential.lock().expect("no panic while refreshing");
         let now = OffsetDateTime::now_utc().unix_timestamp();
         match &*current {
-            None => Err(Error::new(Kind::SignIn, "You are not signed in. Use: cvcli login")),
+            None => Err(sign_in_again(tr!("You are not signed in", "你还没有登录"))),
             Some(Credential::Token { token }) => Ok(token.clone()),
             Some(Credential::OAuth { access, expires, .. }) if *expires > now + 30 => Ok(access.clone()),
             Some(Credential::OAuth { refresh, .. }) => {
@@ -240,9 +317,11 @@ impl Client {
                         Ok(access)
                     }
                     Err(code) if code == "invalid_grant" => {
-                        Err(Error::new(Kind::SignIn, "Your sign-in has expired or was revoked. Use: cvcli login"))
+                        Err(sign_in_again(tr!("Your sign-in has expired or was revoked", "登录已过期或被撤销")))
                     }
-                    Err(code) => Err(Error::failed(format!("The sign-in could not be renewed: {code}"))),
+                    Err(code) => {
+                        Err(sign_in_again(tr!("The sign-in could not be renewed: {code}", "登录状态续期失败：{code}")))
+                    }
                 }
             }
         }
@@ -277,18 +356,22 @@ impl Client {
         };
         let mut response = sent.map_err(network)?;
         let status = response.status().as_u16();
-        let envelope: Envelope = response
-            .body_mut()
-            .read_json()
-            .map_err(|_| Error::failed(format!("{} does not answer like CertVault (status {status})", self.url)))?;
+        let envelope: Envelope = response.body_mut().read_json().map_err(|_| {
+            let url = &self.url;
+            Error::failed(tr!(
+                "{url} does not answer like CertVault (status {status})",
+                "{url} 不像是 CertVault 服务器（状态码 {status}）"
+            ))
+            .hint(tr!("Check the address: `cvcli server list`", "请检查地址是否正确：`cvcli server list`"))
+        })?;
         match envelope.code {
             200 | 204 => Ok(envelope.data),
             // An empty list
             404 if envelope.data.get("total").is_some() => Ok(envelope.data),
-            401 => Err(Error::new(Kind::SignIn, format!("{} Use: cvcli login", envelope.msg))),
-            403 => Err(Error::new(Kind::Denied, envelope.msg)),
-            404 => Err(Error::new(Kind::NotFound, envelope.msg)),
-            _ => Err(Error::failed(envelope.msg)),
+            401 => Err(sign_in_again(server_message(&envelope.msg))),
+            403 => Err(denied(&envelope.msg)),
+            404 => Err(Error::new(Kind::NotFound, server_message(&envelope.msg))),
+            _ => Err(Error::failed(server_message(&envelope.msg))),
         }
     }
 
@@ -323,7 +406,12 @@ impl Client {
     }
 
     pub fn certs(&self, keyword: &str) -> Result<Vec<Cert>> {
-        self.all("/user/cert/ssl", &[("keyword", keyword.into()), ("orderBy", "notAfter".into())])
+        let certs: Vec<Cert> =
+            self.all("/user/cert/ssl", &[("keyword", keyword.into()), ("orderBy", "notAfter".into())])?;
+        if self.stored && keyword.is_empty() {
+            completion::remember_certs(&self.url, certs.iter().map(|c| (c.uuid.clone(), c.comment.clone())).collect());
+        }
+        Ok(certs)
     }
 
     /// CAs certificates can be requested from
@@ -345,7 +433,7 @@ impl Client {
     pub fn pem(&self, kind: &str, uuid: &str, chain: bool, root: bool) -> Result<String> {
         let query = [("isChain", chain.to_string()), ("needRootCa", root.to_string())];
         let data: String = self.get(&format!("/user/cert/{kind}/{uuid}/cer"), &query)?;
-        String::from_utf8(decode(&data)?).map_err(|_| Error::failed("The server sent something unexpected"))
+        String::from_utf8(decode(&data)?).map_err(unexpected)
     }
 
     pub fn issue(&self, body: Value) -> Result<Issued> {
@@ -414,7 +502,7 @@ impl Client {
 }
 
 fn parse<T: DeserializeOwned>(value: Value) -> Result<T> {
-    serde_json::from_value(value).map_err(|e| Error::failed(format!("The server sent something unexpected: {e}")))
+    serde_json::from_value(value).map_err(unexpected)
 }
 
 fn query_string(query: &[(&str, String)]) -> String {
@@ -437,6 +525,16 @@ pub fn encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_the_missing_permission() {
+        let e = denied("The API token does not have the ssl:issue permission.");
+        assert!(e.message.contains("ssl:issue") && e.hint.unwrap().contains("API & integrations"));
+        assert!(
+            denied("The application was not granted the binding permission.").hint.unwrap().contains("cvcli login")
+        );
+        assert_eq!(denied("The CA is not yours.").message, "The CA is not yours.");
+    }
 
     #[test]
     fn encodes_queries() {

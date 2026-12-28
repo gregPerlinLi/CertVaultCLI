@@ -1,22 +1,25 @@
 //! The commands. Results go to stdout, everything meant for people watching to stderr.
 
-use std::io::{IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum, ValueHint};
+use clap_complete::engine::ArgValueCompleter;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
-use unicode_width::UnicodeWidthStr;
 
+use crate::actions;
 use crate::api::{Ca, Cert, Client, Ticket};
 use crate::app::Lang;
+use crate::completion::{self, Shell};
 use crate::config::{self, Config, Credential, Store};
 use crate::error::{Error, Kind, Result};
 use crate::files;
 use crate::login;
 use crate::seal::Recipient;
+use crate::style::{self, Cell, Tone, cell, print as out};
 use crate::x509;
 
 #[derive(Subcommand)]
@@ -41,8 +44,18 @@ pub enum Command {
     Request(RequestCommand),
     /// Your recent operations
     Audit {
+        /// How many
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
         limit: u32,
+    },
+    /// Set up completion with the Tab key
+    Completion {
+        /// Your shell, when it is not the one in use
+        #[arg(value_enum)]
+        shell: Option<Shell>,
+        /// Change the configuration of the shell instead of printing the script
+        #[arg(long)]
+        install: bool,
     },
 }
 
@@ -66,9 +79,17 @@ pub enum ServerCommand {
     /// List the servers
     List,
     /// Use a server from now on
-    Use { name: String },
+    Use {
+        /// Name of the server
+        #[arg(add = ArgValueCompleter::new(completion::servers))]
+        name: String,
+    },
     /// Forget a server and its credentials
-    Remove { name: String },
+    Remove {
+        /// Name of the server
+        #[arg(add = ArgValueCompleter::new(completion::servers))]
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -82,11 +103,17 @@ pub enum CertCommand {
         expiring: Option<i64>,
     },
     /// Show one certificate
-    Show { cert: String },
+    Show {
+        /// Name, UUID or start of the UUID
+        #[arg(add = ArgValueCompleter::new(completion::certs))]
+        cert: String,
+    },
     /// Issue a certificate
     Issue(Issue),
     /// Renew a certificate; it keeps its key and UUID
     Renew {
+        /// Name, UUID or start of the UUID
+        #[arg(add = ArgValueCompleter::new(completion::certs))]
         cert: String,
         /// Validity in days
         #[arg(long, default_value_t = 365, value_parser = clap::value_parser!(u32).range(1..=3650))]
@@ -100,10 +127,19 @@ pub enum CertCommand {
     /// Issue, renew or only download, whatever is needed; made for CI
     Ensure(Ensure),
     /// Change the comment, which is the name shown in CertVault
-    Comment { cert: String, comment: String },
+    Comment {
+        /// Name, UUID or start of the UUID
+        #[arg(add = ArgValueCompleter::new(completion::certs))]
+        cert: String,
+        /// New comment
+        comment: String,
+    },
     /// Revoke a certificate; this cannot be undone
     Revoke {
+        /// Name, UUID or start of the UUID
+        #[arg(add = ArgValueCompleter::new(completion::certs))]
         cert: String,
+        /// Why it is revoked
         #[arg(long, value_enum, default_value = "unspecified")]
         reason: Reason,
         /// Also revoke earlier versions, which have the same key
@@ -115,6 +151,8 @@ pub enum CertCommand {
     },
     /// Delete a certificate; this cannot be undone
     Delete {
+        /// Name, UUID or start of the UUID
+        #[arg(add = ArgValueCompleter::new(completion::certs))]
         cert: String,
         /// Also revoke it
         #[arg(long)]
@@ -134,7 +172,7 @@ pub struct Issue {
     #[arg(long, value_delimiter = ',')]
     san: Vec<String>,
     /// Name or UUID of the CA; not needed when there is only one
-    #[arg(long)]
+    #[arg(long, add = ArgValueCompleter::new(completion::cas))]
     ca: Option<String>,
     /// Validity in days
     #[arg(long, default_value_t = 365, value_parser = clap::value_parser!(u32).range(1..=3650))]
@@ -146,7 +184,7 @@ pub struct Issue {
     #[arg(long)]
     comment: Option<String>,
     /// Write the certificate, the chain and the private key to this directory
-    #[arg(long)]
+    #[arg(long, value_hint = ValueHint::DirPath)]
     out: Option<PathBuf>,
 }
 
@@ -161,11 +199,11 @@ pub struct Ensure {
 
 #[derive(Args)]
 pub struct Export {
-    /// UUID, the start of one, or the name shown in CertVault
-    #[arg(required = true, num_args = 1..=20)]
+    /// Names, UUIDs or starts of UUIDs
+    #[arg(required = true, num_args = 1..=20, add = ArgValueCompleter::new(completion::certs))]
     certs: Vec<String>,
     /// Directory to write to; several certificates get one each in it
-    #[arg(long, default_value = ".")]
+    #[arg(long, default_value = ".", value_hint = ValueHint::DirPath)]
     out: PathBuf,
     /// Only the certificate and its chain
     #[arg(long)]
@@ -186,14 +224,21 @@ pub enum CaCommand {
     /// List the CAs
     List,
     /// Show one CA
-    Show { ca: String },
+    Show {
+        /// Name or UUID of the CA
+        #[arg(add = ArgValueCompleter::new(completion::cas))]
+        ca: String,
+    },
     /// Write the certificate of a CA to a file, or print it
     Export {
+        /// Name or UUID of the CA
+        #[arg(add = ArgValueCompleter::new(completion::cas))]
         ca: String,
         /// With the CAs above it, root included
         #[arg(long)]
         chain: bool,
-        #[arg(long)]
+        /// File to write; printed when omitted
+        #[arg(long, value_hint = ValueHint::FilePath)]
         out: Option<PathBuf>,
     },
 }
@@ -201,9 +246,15 @@ pub enum CaCommand {
 #[derive(Subcommand)]
 pub enum RequestCommand {
     /// Wait for the approval and write the files
-    Wait { id: String },
+    Wait {
+        /// ID of the request
+        id: String,
+    },
     /// Take a request back
-    Cancel { id: String },
+    Cancel {
+        /// ID of the request
+        id: String,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -220,6 +271,8 @@ pub struct Context {
     pub lang: Lang,
     pub json: bool,
     pub server: Option<String>,
+    /// No animations
+    pub still: bool,
 }
 
 /// Kept while a request is open, so another call can collect the keys
@@ -239,6 +292,7 @@ pub fn run(ctx: &Context, command: Command) -> Result<()> {
             // Forgotten here even when the server cannot be told
             let told = client.sign_out();
             config::remove_credential(&client.url)?;
+            completion::forget(&client.url);
             ctx.done(json!({"server": client.url}), ctx.t("Signed out", "已退出登录"));
             told
         }
@@ -262,6 +316,7 @@ pub fn run(ctx: &Context, command: Command) -> Result<()> {
             Ok(())
         }
         Command::Audit { limit } => audit(ctx, limit),
+        Command::Completion { shell, install } => complete(ctx, shell, install),
     }
 }
 
@@ -286,7 +341,7 @@ impl Context {
 
     /// The outcome of a change
     fn done(&self, value: Value, text: &str) {
-        if self.json { self.print(&value) } else { eprintln!("✓ {text}") }
+        if self.json { self.print(&value) } else { style::success(text) }
     }
 
     fn date(&self, at: OffsetDateTime) -> String {
@@ -308,18 +363,22 @@ impl Context {
             return Ok(());
         }
         if !std::io::stdin().is_terminal() {
-            return Err(Error::new(Kind::Usage, "This cannot be undone. Add --yes to confirm"));
+            return Err(Error::new(
+                Kind::Usage,
+                tr!("This cannot be undone, so it has to be confirmed", "此操作无法撤销，需要确认"),
+            )
+            .hint(tr!("In scripts, add --yes", "在脚本中请加上 --yes")));
         }
-        eprint!("{question} [y/N] ");
+        eprintln!("{} {}", style::err(Tone::Warn, "!"), style::err(Tone::Bold, question));
+        eprint!("  {} [y/N] ", self.t("This cannot be undone. Continue?", "此操作无法撤销，继续吗？"));
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
-        if matches!(answer.trim(), "y" | "Y" | "yes") { Ok(()) } else { Err(Error::failed("Cancelled")) }
+        if matches!(answer.trim(), "y" | "Y" | "yes") {
+            Ok(())
+        } else {
+            Err(Error::failed(tr!("Cancelled, nothing was changed", "已取消，没有做任何更改")))
+        }
     }
-}
-
-/// A closed pipe, as with `| head`, is not worth a message
-fn out(text: &str) {
-    let _ = std::io::stdout().write_all(text.as_bytes());
 }
 
 fn client_for(url: &str) -> Result<Client> {
@@ -350,19 +409,36 @@ fn state(cert: &Cert) -> &'static str {
     }
 }
 
-/// Columns as wide as needed; Chinese characters take two cells
-fn table(rows: &[Vec<String>]) {
-    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let widths: Vec<usize> =
-        (0..columns).map(|c| rows.iter().filter_map(|r| r.get(c)).map(|s| s.width()).max().unwrap_or(0)).collect();
-    for row in rows {
-        let mut line = String::new();
-        for (c, cell) in row.iter().enumerate() {
-            line.push_str(cell);
-            line.push_str(&" ".repeat(widths[c] - cell.width() + 2));
-        }
-        out(&format!("{}\n", line.trim_end()));
+fn cert_tone(state: &str) -> Tone {
+    match state {
+        "revoked" | "expired" => Tone::Bad,
+        "expiring" => Tone::Warn,
+        _ => Tone::Good,
     }
+}
+
+/// `2027-03-28  剩 90 天`, the second part in the tone of the state
+fn expiry(ctx: &Context, at: OffsetDateTime, tone: Tone) -> [Cell; 2] {
+    [cell(Tone::Plain, ctx.date(at)), cell(if tone == Tone::Good { Tone::Faint } else { tone }, ctx.left(at))]
+}
+
+fn head(titles: &[&str]) -> Vec<Cell> {
+    titles.iter().map(|t| cell(Tone::Faint, *t)).collect()
+}
+
+fn short(uuid: &str) -> Cell {
+    cell(Tone::Faint, &uuid[..8.min(uuid.len())])
+}
+
+/// Name and state above the facts of one thing
+fn title(name: &str, state: &str, tone: Tone) {
+    out(&format!("\n  {}  {}\n\n", style::out(Tone::Bold, name), style::out(tone, &format!("● {state}"))));
+}
+
+/// The part of the validity that is left
+fn life(from: OffsetDateTime, to: OffsetDateTime) -> f64 {
+    let total = (to - from).as_seconds_f64();
+    if total <= 0.0 { 0.0 } else { (to - OffsetDateTime::now_utc()).as_seconds_f64() / total }
 }
 
 // ---- servers and sign-in ----
@@ -380,16 +456,24 @@ fn sign_in(ctx: &Context, args: Login) -> Result<()> {
         Credential::Token { token: token.trim().to_string() }
     } else if args.device || !login::has_browser() {
         login::device(&anonymous, |d| {
-            eprintln!("{}\n\n  {}\n", ctx.t("Open this page on any device:", "在任意设备上打开："), d.verification_uri);
-            eprintln!("{}  {}\n", ctx.t("and enter the code", "并输入代码"), d.user_code);
+            eprintln!(
+                "{}\n\n  {}\n",
+                ctx.t("Open this page on any device and enter the code:", "在任意设备上打开这个页面，并输入代码："),
+                style::err(Tone::Accent, &d.verification_uri)
+            );
+            code_panel(ctx.t("Code", "代码"), &d.user_code);
             if let Some(url) = &d.verification_uri_complete {
-                eprintln!("{} {url}", ctx.t("or directly:", "或直接打开："));
+                eprintln!("\n{} {url}", style::err(Tone::Faint, ctx.t("Or open directly:", "或直接打开：")));
             }
         })?
     } else {
         login::browser(&anonymous, |url| {
             login::open_browser(url);
-            eprintln!("{}\n\n  {url}\n", ctx.t("Sign in with your browser. If it does not open:", "请在浏览器中登录。没有自动打开时，请访问："));
+            eprintln!(
+                "{}\n\n  {}\n",
+                ctx.t("Sign in with your browser. If it does not open:", "请在浏览器中登录。没有自动打开时，请访问："),
+                style::err(Tone::Accent, url)
+            );
         })?
     };
     let client = Client::new(url.clone(), Some(credential.clone()), false);
@@ -399,13 +483,32 @@ fn sign_in(ctx: &Context, args: Login) -> Result<()> {
     config.save()?;
     if store == Store::File && !ctx.json {
         let path = config::dir()?.join("credentials.toml");
-        eprintln!("{} {}", ctx.t("No system keyring; the credentials are in", "没有系统钥匙串，凭据保存在"), path.display());
+        eprintln!(
+            "{}",
+            style::err(
+                Tone::Faint,
+                &format!(
+                    "{} {}",
+                    ctx.t("No system keyring; the credentials are in", "没有系统钥匙串，凭据保存在"),
+                    path.display()
+                )
+            )
+        );
     }
     let text = match ctx.lang {
         Lang::En => format!("Signed in to {name} as {}", profile.username),
         Lang::Zh => format!("已登录 {name}，账户 {}", profile.username),
     };
     ctx.done(json!({"server": name, "url": url, "username": profile.username, "role": profile.role}), &text);
+    if !ctx.json {
+        style::tip(&tr!("Next: `cvcli cert list`", "接下来可以试试：`cvcli cert list`"));
+        if completion::Shell::current().is_some() {
+            style::tip(&tr!(
+                "Completion with Tab: `cvcli completion --install`",
+                "启用 Tab 补全：`cvcli completion --install`"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -422,10 +525,22 @@ fn status(ctx: &Context) -> Result<()> {
         2 => ctx.t("Admin", "管理员"),
         _ => ctx.t("Superadmin", "超级管理员"),
     };
-    table(&[
-        vec![ctx.t("Server", "服务器").into(), format!("{} ({version})", client.url)],
-        vec![ctx.t("Account", "账户").into(), format!("{} · {role}", profile.username)],
+    out("\n");
+    style::facts(&[
+        (
+            ctx.t("Server", "服务器"),
+            format!("{}  {}", style::out(Tone::Accent, &client.url), style::out(Tone::Faint, &version)),
+        ),
+        (
+            ctx.t("Account", "账户"),
+            format!("{}  {}", style::out(Tone::Bold, &profile.username), style::out(Tone::Faint, role)),
+        ),
+        (
+            ctx.t("Sign-in", "登录方式"),
+            (if client.uses_token() { ctx.t("API token", "API 令牌") } else { ctx.t("Browser", "浏览器登录") }).into(),
+        ),
     ]);
+    out("\n");
     Ok(())
 }
 
@@ -433,7 +548,7 @@ fn servers(ctx: &Context, command: ServerCommand) -> Result<()> {
     let mut config = Config::load()?;
     let known = |c: &Config, name: &str| match c.servers.get(name) {
         Some(s) => Ok(s.url.clone()),
-        None => Err(Error::new(Kind::NotFound, format!("There is no server named {name}"))),
+        None => Err(c.unknown(name)),
     };
     match command {
         ServerCommand::List if ctx.json => ctx.print(&json!(
@@ -444,19 +559,30 @@ fn servers(ctx: &Context, command: ServerCommand) -> Result<()> {
                 .collect::<Vec<_>>()
         )),
         ServerCommand::List => {
-            let mark = |n: &str| if config.current.as_deref() == Some(n) { "●" } else { " " }.to_string();
-            let rows: Vec<_> = config.servers.iter().map(|(n, s)| vec![mark(n), n.clone(), s.url.clone()]).collect();
-            table(&rows);
+            let rows: Vec<_> = config
+                .servers
+                .iter()
+                .map(|(n, s)| {
+                    let current = config.current.as_deref() == Some(n);
+                    let (mark, tone) = if current { ("●", Tone::Bold) } else { (" ", Tone::Plain) };
+                    vec![cell(Tone::Good, mark), cell(tone, n), cell(Tone::Faint, &s.url)]
+                })
+                .collect();
+            style::table(&rows, 1, &[]);
+            if rows.is_empty() {
+                style::tip(&tr!("No server yet: `cvcli login <address>`", "还没有服务器：`cvcli login <服务器地址>`"));
+            }
         }
         ServerCommand::Use { name } => {
             let url = known(&config, &name)?;
             config.current = Some(name.clone());
             config.save()?;
-            ctx.done(json!({"name": name, "url": url}), &url);
+            ctx.done(json!({"name": name, "url": url}), &tr!("Now using {name}", "当前服务器：{name}"));
         }
         ServerCommand::Remove { name } => {
             let url = known(&config, &name)?;
             config::remove_credential(&url)?;
+            completion::forget(&url);
             config.servers.remove(&name);
             if config.current.as_deref() == Some(&name) {
                 config.current = config.servers.keys().next().cloned();
@@ -484,20 +610,38 @@ fn find<'a, T>(items: &'a [T], wanted: &str, uuid: fn(&T) -> &str, name: fn(&T) 
     };
     match matches[..] {
         [one] => Ok(one),
-        [] => Err(Error::new(Kind::NotFound, format!("Nothing is named {wanted}"))),
+        [] => {
+            let error = Error::new(Kind::NotFound, tr!("Nothing is named \"{wanted}\"", "找不到“{wanted}”"));
+            Err(match style::similar(wanted, items.iter().map(name)) {
+                Some(near) => error.hint(tr!("Did you mean `{near}`?", "你是不是想找 `{near}`？")),
+                None => error,
+            })
+        }
         _ => {
-            let list: Vec<String> = matches.iter().map(|i| format!("  {}  {}", uuid(i), name(i))).collect();
-            Err(Error::new(Kind::Ambiguous, format!("{wanted} matches several, use the UUID:\n{}", list.join("\n"))))
+            let list: Vec<String> = matches.iter().map(|i| format!("{}  {}", uuid(i), name(i))).collect();
+            let list = list.join("\n");
+            Err(Error::new(
+                Kind::Ambiguous,
+                tr!("\"{wanted}\" matches several:\n{list}", "有多个匹配“{wanted}”的结果：\n{list}"),
+            )
+            .hint(tr!("Use the UUID, or the first characters of it", "请使用 UUID，或 UUID 的前几位")))
         }
     }
 }
 
 fn find_cert<'a>(certs: &'a [Cert], wanted: &str) -> Result<&'a Cert> {
     find(certs, wanted, |c| &c.uuid, |c| &c.comment)
+        .map_err(|e| elsewhere(e, tr!("All certificates: `cvcli cert list`", "查看所有证书：`cvcli cert list`")))
 }
 
 fn find_ca<'a>(cas: &'a [Ca], wanted: &str) -> Result<&'a Ca> {
     find(cas, wanted, |c| &c.uuid, |c| &c.comment)
+        .map_err(|e| elsewhere(e, tr!("All CAs: `cvcli ca list`", "查看所有 CA：`cvcli ca list`")))
+}
+
+/// A hint for errors that have none
+fn elsewhere(e: Error, hint: String) -> Error {
+    if e.hint.is_none() { e.hint(hint) } else { e }
 }
 
 fn cert_json(cert: &Cert) -> Value {
@@ -535,23 +679,45 @@ fn certs(ctx: &Context, command: CertCommand) -> Result<()> {
                 ctx.print(&json!(certs.iter().map(cert_json).collect::<Vec<_>>()));
                 return Ok(());
             }
-            let mut rows = vec![vec![
-                "UUID".into(),
-                ctx.t("NAME", "名称").into(),
-                ctx.t("KEY", "密钥").into(),
-                ctx.t("STATUS", "状态").into(),
-                ctx.t("EXPIRES", "到期").into(),
-            ]];
+            if certs.is_empty() {
+                eprintln!("{}", ctx.t("No certificates found", "没有找到证书"));
+                style::tip(&tr!(
+                    "Issue one: `cvcli cert issue --cn <name>`",
+                    "签发一张：`cvcli cert issue --cn <域名>`"
+                ));
+                return Ok(());
+            }
+            let mut rows = vec![head(&[
+                "UUID",
+                ctx.t("NAME", "名称"),
+                ctx.t("KEY", "密钥"),
+                ctx.t("STATUS", "状态"),
+                ctx.t("EXPIRES", "到期"),
+            ])];
             rows.extend(certs.iter().map(|c| {
+                let state = state(c);
+                let tone = cert_tone(state);
+                // The days left mean nothing once it is revoked
+                let [date, left] = expiry(ctx, c.not_after, if state == "revoked" { Tone::Good } else { tone });
                 vec![
-                    c.uuid[..8.min(c.uuid.len())].to_string(),
-                    c.comment.clone(),
-                    key_name(&c.algorithm, c.key_size),
-                    state_name(ctx, state(c)).into(),
-                    format!("{}  {}", ctx.date(c.not_after), ctx.left(c.not_after)),
+                    short(&c.uuid),
+                    cell(Tone::Bold, &c.comment),
+                    cell(Tone::Faint, key_name(&c.algorithm, c.key_size)),
+                    cell(tone, format!("● {}", state_name(ctx, state))),
+                    date,
+                    left,
                 ]
             }));
-            table(&rows);
+            style::table(&rows, 1, &[2, 4, 0]);
+            let urgent = certs.iter().filter(|c| state(c) == "expiring").count();
+            if urgent > 0 && std::io::stdout().is_terminal() {
+                let text = tr!(
+                    "{urgent} expiring soon. Renew with `cvcli cert renew <name>`",
+                    "{urgent} 张即将到期，续期：`cvcli cert renew <名称>`"
+                );
+                eprintln!();
+                style::tip(&text);
+            }
             Ok(())
         }
         CertCommand::Show { cert } => {
@@ -566,18 +732,25 @@ fn certs(ctx: &Context, command: CertCommand) -> Result<()> {
             }
             let cas = client.cas()?;
             let ca = cas.iter().find(|c| c.uuid == cert.ca_uuid).map_or(&cert.ca_uuid, |c| &c.comment);
-            table(&[
-                vec![ctx.t("Name", "名称").into(), cert.comment.clone()],
-                vec!["UUID".into(), cert.uuid.clone()],
-                vec![ctx.t("Status", "状态").into(), state_name(ctx, state(cert)).into()],
-                vec![
-                    ctx.t("Valid", "有效期").into(),
-                    format!("{} – {}  {}", ctx.date(cert.not_before), ctx.date(cert.not_after), ctx.left(cert.not_after)),
-                ],
-                vec![ctx.t("Key", "密钥").into(), key_name(&cert.algorithm, cert.key_size)],
-                vec![ctx.t("Issuer", "签发 CA").into(), ca.clone()],
-                vec![ctx.t("Names", "备用名称").into(), info.names.join(", ")],
+            let state = state(cert);
+            let tone = cert_tone(state);
+            title(&cert.comment, state_name(ctx, state), tone);
+            style::facts(&[
+                ("UUID", cert.uuid.clone()),
+                (ctx.t("Issuer", "签发 CA"), ca.clone()),
+                (ctx.t("Key", "密钥"), key_name(&cert.algorithm, cert.key_size)),
+                (ctx.t("Names", "备用名称"), info.names.join(ctx.t(", ", "、"))),
+                (ctx.t("Valid", "有效期"), format!("{} – {}", ctx.date(cert.not_before), ctx.date(cert.not_after))),
+                (
+                    "",
+                    format!(
+                        "{}  {}",
+                        style::meter(life(cert.not_before, cert.not_after), tone),
+                        style::out(tone, &ctx.left(cert.not_after))
+                    ),
+                ),
             ]);
+            out("\n");
             Ok(())
         }
         CertCommand::Issue(args) => issue(ctx, &client, args),
@@ -604,7 +777,7 @@ fn certs(ctx: &Context, command: CertCommand) -> Result<()> {
         CertCommand::Revoke { cert, reason, all_versions, yes } => {
             let all = client.certs("")?;
             let cert = find_cert(&all, &cert)?;
-            ctx.confirm(&format!("{} {} ({})?", ctx.t("Revoke", "吊销"), cert.comment, cert.uuid), yes)?;
+            ctx.confirm(&format!("{} {} ({})", ctx.t("Revoke", "吊销"), cert.comment, cert.uuid), yes)?;
             client.revoke(&cert.uuid, reason as u8, all_versions)?;
             ctx.done(json!({"uuid": cert.uuid, "status": "revoked"}), ctx.t("Certificate revoked", "证书已吊销"));
             Ok(())
@@ -612,7 +785,7 @@ fn certs(ctx: &Context, command: CertCommand) -> Result<()> {
         CertCommand::Delete { cert, revoke, yes } => {
             let all = client.certs("")?;
             let cert = find_cert(&all, &cert)?;
-            ctx.confirm(&format!("{} {} ({})?", ctx.t("Delete", "删除"), cert.comment, cert.uuid), yes)?;
+            ctx.confirm(&format!("{} {} ({})", ctx.t("Delete", "删除"), cert.comment, cert.uuid), yes)?;
             client.delete(&cert.uuid, revoke.then_some(Reason::CessationOfOperation as u8))?;
             ctx.done(json!({"uuid": cert.uuid, "status": "deleted"}), ctx.t("Certificate deleted", "证书已删除"));
             Ok(())
@@ -655,10 +828,15 @@ fn choose_ca(client: &Client, wanted: Option<&str>) -> Result<Ca> {
     match (wanted, &cas[..]) {
         (Some(w), _) => find_ca(&cas, w).cloned(),
         (None, [one]) => Ok(one.clone()),
-        (None, []) => Err(Error::new(Kind::NotFound, "No CA is available to your account")),
+        (None, []) => {
+            Err(Error::new(Kind::NotFound, tr!("No CA is available to your account", "你的账户没有可用的 CA"))
+                .hint(tr!("Ask an administrator to bind you to one", "请联系管理员为你绑定 CA")))
+        }
         (None, _) => {
-            let list: Vec<String> = cas.iter().map(|c| format!("  {}  {}", c.uuid, c.comment)).collect();
-            Err(Error::new(Kind::Ambiguous, format!("Choose a CA with --ca:\n{}", list.join("\n"))))
+            let list: Vec<String> = cas.iter().map(|c| format!("{}  {}", c.uuid, c.comment)).collect();
+            let list = list.join("\n");
+            Err(Error::new(Kind::Ambiguous, tr!("There are several CAs:\n{list}", "有多个 CA 可用：\n{list}"))
+                .hint(tr!("Choose one with --ca <name>", "请用 --ca <名称> 指定一个")))
         }
     }
 }
@@ -792,7 +970,12 @@ fn write_files(client: &Client, uuid: &str, dir: &Path, key: Option<&[u8]>) -> R
 fn list_files(ctx: &Context, files: &[PathBuf]) {
     if !ctx.json {
         for f in files {
-            out(&format!("{}\n", f.display()));
+            let name = f.file_name().unwrap_or_default().to_string_lossy();
+            let path = f.display().to_string();
+            // Secret files stand out; piped, the plain path is left
+            let secret = name == "privkey.pem";
+            out(&style::out(if secret { Tone::Warn } else { Tone::Plain }, &path));
+            out("\n");
         }
     }
 }
@@ -898,19 +1081,41 @@ fn keys_for(ctx: &Context, client: &Client, certs: &[(String, PathBuf)]) -> Resu
 }
 
 fn show_request(ctx: &Context, ticket: &Ticket, recipient: &Recipient) {
-    eprintln!("{}\n\n  {}\n", ctx.t("Approve the export in the web UI:", "请在网页中批准导出："), ticket.url);
-    eprintln!("  {}  {}\n", ctx.t("Code", "校验码"), recipient.code(&ticket.uuid));
+    eprintln!(
+        "{}\n\n  {}\n",
+        ctx.t("Approve the export in the web UI:", "请在网页中批准导出："),
+        style::err(Tone::Accent, &ticket.url)
+    );
+    code_panel(ctx.t("Code", "校验码"), &recipient.code(&ticket.uuid));
+    let same = ctx.t("Approve only if the web page shows the same code", "网页中的校验码与此相同时才能批准");
+    eprintln!("  {}\n", style::err(Tone::Faint, same));
+}
+
+fn code_panel(label: &str, code: &str) {
+    style::panel(&[vec![cell(Tone::Faint, label), cell(Tone::Plain, "  "), cell(Tone::Bold, code)]]);
 }
 
 fn await_keys(ctx: &Context, client: &Client, recipient: &Recipient, ticket: &Ticket) -> Result<Keys> {
     let live = std::io::stderr().is_terminal() && !ctx.json;
     let mut status = ticket.status.clone();
+    let mut frame = 0;
     while status == "PENDING" {
-        if live {
-            let left = (ticket.expires_at - OffsetDateTime::now_utc()).whole_seconds().max(0);
-            eprint!("\r  {} {}:{:02} ", ctx.t("Waiting", "等待批准"), left / 60, left % 60);
+        // The server is asked every two seconds, the spinner turns in between
+        for _ in 0..20 {
+            if live {
+                const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                let left = (ticket.expires_at - OffsetDateTime::now_utc()).whole_seconds().max(0);
+                let mark = if ctx.still { "…" } else { SPINNER[frame % SPINNER.len()] };
+                let time = style::err(Tone::Faint, &format!("{}:{:02}", left / 60, left % 60));
+                eprint!(
+                    "\r  {} {} {time} ",
+                    style::err(Tone::Accent, mark),
+                    ctx.t("Waiting for your approval", "等待你的批准")
+                );
+                frame += 1;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        std::thread::sleep(Duration::from_secs(2));
         match client.ticket(&ticket.uuid) {
             Ok(t) => status = t.status,
             // A short interruption does not end the request
@@ -928,24 +1133,33 @@ fn await_keys(ctx: &Context, client: &Client, recipient: &Recipient, ticket: &Ti
     }
     forget_pending(&ticket.uuid);
     let message = match status.as_str() {
-        "REJECTED" => "The export was rejected in the web UI",
-        "CANCELLED" => "The request was cancelled",
-        "COLLECTED" => "The private keys of this request were already collected",
-        _ => "Nobody approved the export in time",
+        "REJECTED" => tr!("The export was rejected in the web UI", "导出请求在网页中被拒绝"),
+        "CANCELLED" => tr!("The request was cancelled", "请求已取消"),
+        "COLLECTED" => tr!("The private keys of this request were already collected", "这个请求的私钥已经领取过"),
+        _ => tr!("Nobody approved the export in time", "没有在规定时间内批准"),
     };
-    Err(Error::new(Kind::NotApproved, message))
+    let error = Error::new(Kind::NotApproved, message);
+    Err(if status == "REJECTED" {
+        error
+    } else {
+        error.hint(tr!("Run the export again to make a new request", "重新运行导出命令即可发起新的请求"))
+    })
 }
 
 fn pending_path(id: &str) -> Result<PathBuf> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-        return Err(Error::new(Kind::Usage, format!("Not a request: {id}")));
+        return Err(Error::new(Kind::Usage, tr!("Not the ID of a request: {id}", "这不是有效的请求编号：{id}")));
     }
     Ok(config::dir()?.join("requests").join(format!("{id}.json")))
 }
 
 fn load_pending(id: &str) -> Result<Pending> {
-    let text = std::fs::read_to_string(pending_path(id)?)
-        .map_err(|_| Error::new(Kind::NotFound, format!("There is no open request {id} on this computer")))?;
+    let text = std::fs::read_to_string(pending_path(id)?).map_err(|_| {
+        Error::new(
+            Kind::NotFound,
+            tr!("There is no open request {id} on this computer", "这台电脑上没有编号为 {id} 的待领取请求"),
+        )
+    })?;
     serde_json::from_str(&text).map_err(|e| Error::failed(e.to_string()))
 }
 
@@ -973,6 +1187,9 @@ fn host_name() -> Option<String> {
 fn cas(ctx: &Context, command: CaCommand) -> Result<()> {
     let client = ctx.client()?;
     let mut all = client.cas()?;
+    if client.stores() {
+        completion::remember_cas(&client.url, all.iter().map(|c| (c.uuid.clone(), c.comment.clone())).collect());
+    }
     // Admins also see the CAs they manage without being bound to them
     if let Ok(managed) = client.managed_cas() {
         for ca in managed {
@@ -983,33 +1200,37 @@ fn cas(ctx: &Context, command: CaCommand) -> Result<()> {
     }
     let kind = |c: &Ca| if c.parent_ca.is_none() { ctx.t("root", "根") } else { ctx.t("intermediate", "中间") };
     let state = |c: &Ca| match () {
-        _ if c.revoked_at.is_some() => ctx.t("revoked", "已吊销"),
-        _ if !c.available => ctx.t("disabled", "已停用"),
-        _ if days_left(c.not_after) < 0 => ctx.t("expired", "已过期"),
-        _ => ctx.t("valid", "有效"),
+        _ if c.revoked_at.is_some() => (Tone::Bad, ctx.t("revoked", "已吊销")),
+        _ if !c.available => (Tone::Faint, ctx.t("disabled", "已停用")),
+        _ if days_left(c.not_after) < 0 => (Tone::Bad, ctx.t("expired", "已过期")),
+        _ if days_left(c.not_after) < 30 => (Tone::Warn, ctx.t("expiring", "即将到期")),
+        _ => (Tone::Good, ctx.t("valid", "有效")),
     };
     match command {
         CaCommand::List if ctx.json => ctx.print(&json!(all)),
         CaCommand::List => {
-            let mut rows = vec![vec![
-                "UUID".into(),
-                ctx.t("NAME", "名称").into(),
-                ctx.t("TYPE", "类型").into(),
-                ctx.t("KEY", "密钥").into(),
-                ctx.t("STATUS", "状态").into(),
-                ctx.t("EXPIRES", "到期").into(),
-            ]];
+            let mut rows = vec![head(&[
+                "UUID",
+                ctx.t("NAME", "名称"),
+                ctx.t("TYPE", "类型"),
+                ctx.t("KEY", "密钥"),
+                ctx.t("STATUS", "状态"),
+                ctx.t("EXPIRES", "到期"),
+            ])];
             rows.extend(all.iter().map(|c| {
+                let (tone, name) = state(c);
+                let [date, left] = expiry(ctx, c.not_after, if tone == Tone::Faint { Tone::Good } else { tone });
                 vec![
-                    c.uuid[..8.min(c.uuid.len())].to_string(),
-                    c.comment.clone(),
-                    kind(c).into(),
-                    key_name(&c.algorithm, c.key_size),
-                    state(c).into(),
-                    format!("{}  {}", ctx.date(c.not_after), ctx.left(c.not_after)),
+                    short(&c.uuid),
+                    cell(Tone::Bold, &c.comment),
+                    cell(Tone::Plain, kind(c)),
+                    cell(Tone::Faint, key_name(&c.algorithm, c.key_size)),
+                    cell(tone, format!("● {name}")),
+                    date,
+                    left,
                 ]
             }));
-            table(&rows);
+            style::table(&rows, 1, &[3, 5, 2, 0]);
         }
         CaCommand::Show { ca } => {
             let ca = find_ca(&all, &ca)?;
@@ -1017,15 +1238,24 @@ fn cas(ctx: &Context, command: CaCommand) -> Result<()> {
                 ctx.print(&json!(ca));
                 return Ok(());
             }
-            table(&[
-                vec![ctx.t("Name", "名称").into(), ca.comment.clone()],
-                vec!["UUID".into(), ca.uuid.clone()],
-                vec![ctx.t("Type", "类型").into(), kind(ca).into()],
-                vec![ctx.t("Status", "状态").into(), state(ca).into()],
-                vec![ctx.t("Valid", "有效期").into(), format!("{} – {}", ctx.date(ca.not_before), ctx.date(ca.not_after))],
-                vec![ctx.t("Key", "密钥").into(), key_name(&ca.algorithm, ca.key_size)],
-                vec![ctx.t("Owner", "所有者").into(), ca.owner.clone()],
+            let (tone, name) = state(ca);
+            title(&ca.comment, name, tone);
+            style::facts(&[
+                ("UUID", ca.uuid.clone()),
+                (ctx.t("Type", "类型"), kind(ca).into()),
+                (ctx.t("Key", "密钥"), key_name(&ca.algorithm, ca.key_size)),
+                (ctx.t("Owner", "所有者"), ca.owner.clone()),
+                (ctx.t("Valid", "有效期"), format!("{} – {}", ctx.date(ca.not_before), ctx.date(ca.not_after))),
+                (
+                    "",
+                    format!(
+                        "{}  {}",
+                        style::meter(life(ca.not_before, ca.not_after), tone),
+                        style::out(tone, &ctx.left(ca.not_after))
+                    ),
+                ),
             ]);
+            out("\n");
         }
         CaCommand::Export { ca, chain, out: path } => {
             let ca = find_ca(&all, &ca)?;
@@ -1053,16 +1283,41 @@ fn audit(ctx: &Context, limit: u32) -> Result<()> {
         .iter()
         .map(|e| {
             let at = e.time.to_offset(time::UtcOffset::current_local_offset().unwrap_or(e.time.offset()));
+            let (tone, mark) = if e.success { (Tone::Good, "✓") } else { (Tone::Bad, "✗") };
             vec![
-                format!("{} {:02}:{:02}", ctx.date(e.time), at.hour(), at.minute()),
-                if e.success { "✓" } else { "✗" }.into(),
-                e.action.clone(),
-                e.client.clone().unwrap_or_default(),
-                e.target_name.clone().or(e.target_id.clone()).unwrap_or_default(),
+                cell(Tone::Faint, format!("{} {:02}:{:02}", ctx.date(e.time), at.hour(), at.minute())),
+                cell(tone, mark),
+                cell(Tone::Bold, actions::name(&e.action)),
+                cell(Tone::Plain, e.target_name.clone().or(e.target_id.clone()).unwrap_or_default()),
+                cell(Tone::Faint, e.client.clone().unwrap_or_default()),
             ]
         })
         .collect();
-    table(&rows);
+    style::table(&rows, 3, &[4, 0]);
+    Ok(())
+}
+
+fn complete(ctx: &Context, shell: Option<Shell>, install: bool) -> Result<()> {
+    let Some(shell) = shell.or_else(Shell::current) else {
+        return Err(Error::new(Kind::Usage, tr!("Your shell was not recognized", "无法识别你使用的 Shell"))
+            .hint(tr!("Name it: `cvcli completion bash`", "请指定名称：`cvcli completion bash`")));
+    };
+    if install {
+        let path = completion::install(shell)?;
+        ctx.done(
+            json!({"file": path}),
+            &format!("{} {}", ctx.t("Completion is set up in", "补全已写入"), path.display()),
+        );
+        if !ctx.json {
+            style::tip(&tr!("It works in every new terminal", "重新打开终端后生效"));
+        }
+        return Ok(());
+    }
+    out(&completion::script(shell)?);
+    if std::io::stdout().is_terminal() {
+        eprintln!();
+        style::tip(&tr!("To set it up: `cvcli completion --install`", "自动设置：`cvcli completion --install`"));
+    }
     Ok(())
 }
 

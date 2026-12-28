@@ -193,7 +193,9 @@ impl App {
             self.toast = None;
         }
         let issued = match &self.overlay {
-            Some(Overlay::Issue(f)) if f.done.is_none() && f.sent.is_some_and(|t| t.elapsed() > ISSUING) => Some(f.clone()),
+            Some(Overlay::Issue(f)) if f.done.is_none() && f.sent.is_some_and(|t| t.elapsed() > ISSUING) => {
+                Some(f.clone())
+            }
             _ => None,
         };
         if let Some(mut form) = issued {

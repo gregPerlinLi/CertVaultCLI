@@ -2,22 +2,49 @@
 
 Terminal UI and command line for [CertVault](https://github.com/gregPerlinLi/CertVault), a self-hosted private PKI.
 
-Version 4 is a rewrite in Rust and still in development. **This state is a prototype of the terminal UI with fictional data: it does not connect to a server yet.** The Go version (2.0.0) is in the history of this repository; it cannot sign in to CertVault 3.x.
+Version 4 is a rewrite in Rust and still in development; it needs CertVault 4.0. The commands work with a server. **The interface that opens without a command is still a prototype with fictional data.** The Go version (2.0.0) is in the history of this repository; it cannot sign in to CertVault 3.x or later.
 
-## Try the prototype
+## Use it
 
 ```bash
-cargo run --release
+cargo build --release
+
+cvcli login vault.example.com
+cvcli cert list
+cvcli cert export www.example.com --out ./tls
+cvcli completion --install
 ```
+
+`cvcli --help` and `cvcli <command> --help` explain everything else, in English or Chinese.
+
+- **Private keys** are only written to files, with access for you alone. You approve each export in the web UI after comparing a code.
+- **CI**: `cvcli cert ensure --cn app.example.com --out ./tls` issues, renews or only downloads. Set `CVCLI_SERVER` and `CVCLI_TOKEN` (or `CVCLI_TOKEN_FILE`) to an API token with `ssl:privkey:unattended`.
+- **Scripts**: `--json` prints JSON, also for errors (on standard error).
+
+| Exit code | |
+|---|---|
+| 1 | Failed |
+| 2 | Wrong arguments |
+| 3 | Not signed in |
+| 4 | Not allowed |
+| 5 | Not found |
+| 6 | A name matches several |
+| 7 | Server not reachable |
+| 8 | Not approved |
+
+## Settings
 
 | Option | Environment | |
 |---|---|---|
+| `--server` | `CVCLI_SERVER` | Name or address of the server |
 | `--lang en\|zh` | `CVCLI_LANG` | Language, follows the system by default |
-| `--theme dark\|light` | `CVCLI_THEME` | Color theme, follows the terminal when it says so |
-| `--color truecolor\|256\|none` | `CVCLI_COLOR` | Colors, detected by default |
+| `--color truecolor\|256\|none` | `CVCLI_COLOR` | Colors, detected by default; `NO_COLOR` is respected |
 | `--reduced-motion` | `CVCLI_REDUCED_MOTION=true` | No animations |
+| `--theme dark\|light` | `CVCLI_THEME` | Theme of the interface |
 
-Everything works with the keyboard and the mouse. `Ctrl+P` opens the commands, `?` shows the shortcuts. The terminal is asked whether it shows true color, which also works over SSH; otherwise 256 colors are used, with gray instead of deep blue backgrounds. Set `--color truecolor` if yours is not recognized. `NO_COLOR` is respected.
+## Tests
+
+`cargo test`, and `tests/e2e.py` against a test server (never one that is in use).
 
 ## License
 
