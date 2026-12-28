@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.0.0-beta.5
+
+**Changed**
+
+- The arrow keys follow the trust constellation: left goes to the CA that signed the selected one, right to what it signed, up and down move within the column. Right after left goes back to where you came from
+- The certificate that is selected in the constellation is marked in the expiry runway too
+
 ## 4.0.0-beta.4
 
 **Changed**

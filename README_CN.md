@@ -60,7 +60,7 @@ cvcli renew schedule
 
 ```yaml
 certificate:
-  image: ghcr.io/gregperlinli/cvcli:4.0.0-beta.4
+  image: ghcr.io/gregperlinli/cvcli:4.0.0-beta.5
   variables:
     CVCLI_SERVER: https://vault.example.com
     # CVCLI_TOKEN：在 CI 设置中添加隐藏变量，填入 API 令牌

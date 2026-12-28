@@ -1,6 +1,6 @@
 [package]
 name = "cvcli"
-version = "4.0.0-beta.4"
+version = "4.0.0-beta.5"
 edition = "2024"
 description = "Terminal UI and command line for CertVault, a self-hosted private PKI"
 license = "Apache-2.0"

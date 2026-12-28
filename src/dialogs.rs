@@ -611,6 +611,7 @@ fn help(p: &mut Painter, area: Rect, lift: u16) {
         ("1 – 5", p.lang.t("Go to a page", "切换页面")),
         ("Tab", p.lang.t("Next button or field, Shift+Tab back", "下一个按钮或输入项，Shift+Tab 返回")),
         ("↑↓ ←→", p.lang.t("Move in the list, choose an option", "在列表中移动，切换选项")),
+        ("", p.lang.t("Dashboard: ←→ issuer or issued, ↑↓ same column", "仪表盘：←→ 上级或下级，↑↓ 同一列")),
         ("Enter", p.lang.t("Open or confirm", "打开或确认")),
         ("Esc", p.lang.t("Close or clear", "关闭或清除")),
         ("", ""),

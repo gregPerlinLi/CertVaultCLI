@@ -60,7 +60,7 @@ The token file contains an API token with write access and the permissions `ssl:
 
 ```yaml
 certificate:
-  image: ghcr.io/gregperlinli/cvcli:4.0.0-beta.4
+  image: ghcr.io/gregperlinli/cvcli:4.0.0-beta.5
   variables:
     CVCLI_SERVER: https://vault.example.com
     # CVCLI_TOKEN: a masked variable with an API token
