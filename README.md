@@ -1,4 +1,4 @@
-# CertVault CLI
+<h1><img src="assets/logo.svg" alt="CertVault CLI" height="80"></h1>
 
 [中文](README_CN.md)
 
@@ -60,7 +60,7 @@ The token file contains an API token with write access and the permissions `ssl:
 
 ```yaml
 certificate:
-  image: ghcr.io/gregperlinli/cvcli:4.0.0
+  image: ghcr.io/gregperlinli/cvcli:4.0.1
   variables:
     CVCLI_SERVER: https://vault.example.com
     # CVCLI_TOKEN: a masked variable with an API token
