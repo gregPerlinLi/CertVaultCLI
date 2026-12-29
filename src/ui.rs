@@ -356,7 +356,7 @@ fn splash(p: &mut Painter, area: Rect, app: &App) {
     logo::draw(p.buf, Rect::new(area.x + (area.width - w) / 2, top, w, rows), &th, ms);
     let shown = ease_out(ms - 900.0, 500.0);
     if ms > 900.0 {
-        let name = "C e r t V a u l t";
+        let name = "C e r t V a u l t   C L I";
         p.center(area, top + rows + 1, name, blend(th.sky, th.ink, shown));
         let line = p.lang.t("Trust, charted.", "星图信任链");
         p.center(area, top + rows + 3, line, blend(th.sky, th.ink_faint, shown));

@@ -1,4 +1,4 @@
-# CertVault CLI
+<h1><img src="assets/logo.svg" alt="CertVault CLI" height="80"></h1>
 
 [English](README.md)
 
@@ -60,7 +60,7 @@ cvcli renew schedule
 
 ```yaml
 certificate:
-  image: ghcr.io/gregperlinli/cvcli:4.0.0
+  image: ghcr.io/gregperlinli/cvcli:4.0.1
   variables:
     CVCLI_SERVER: https://vault.example.com
     # CVCLI_TOKEN：在 CI 设置中添加隐藏变量，填入 API 令牌
