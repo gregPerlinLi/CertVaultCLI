@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.0.1
+
+- CertVault CLI has a logo of its own: the shield of CertVault with a certificate that is also a terminal window. The start screen of the interface shows it, and `cvcli.exe` has it as its icon
+
 ## 4.0.0
 
 A complete rewrite in Rust. It needs CertVault 4.0; the Go version (2.0.0) cannot sign in to CertVault 3 or later.

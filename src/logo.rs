@@ -1,4 +1,4 @@
-//! The CertVault shield, drawn like the loading screen of the web UI: lines first, then color, then a light
+//! The shield of CertVault CLI, drawn like the loading screen of the web UI: lines first, then color, then a light
 //! running along the outline.
 
 use ratatui::buffer::Buffer;
@@ -32,27 +32,48 @@ fn shield() -> Vec<Point> {
     p
 }
 
-fn badge() -> Vec<Point> {
-    let mut p = vec![(9.0, 3.3)];
-    curve(&mut p, (12.0, 3.3), (14.4, 5.7), (14.4, 8.8));
-    curve(&mut p, (14.4, 10.6), (13.6, 12.2), (12.2, 13.2));
-    p.extend([(12.2, 19.7), (9.0, 16.6), (5.8, 19.7), (5.8, 13.2)]);
-    curve(&mut p, (4.5, 12.2), (3.6, 10.6), (3.6, 8.8));
-    curve(&mut p, (3.6, 5.7), (6.0, 3.3), (9.0, 3.3));
-    p
+/// Points of `assets/icon-small.svg`, moved into the coordinates of the shield
+fn place(points: &[Point]) -> Vec<Point> {
+    let unit = 24.0 / 287.73;
+    points.iter().map(|(x, y)| ((x - 105.4) * unit + 9.0, y * unit)).collect()
 }
 
-fn hole() -> Vec<Point> {
-    (0..=32)
-        .map(|i| {
-            let a = i as f32 / 32.0 * std::f32::consts::TAU;
-            (9.0 + a.sin() * 2.7, 8.75 + a.cos() * 2.7)
-        })
-        .collect()
+/// The certificate with its ribbon, which is also the terminal window
+fn card() -> Vec<Point> {
+    place(&[
+        (37.0, 62.0),
+        (174.0, 62.0),
+        (182.5, 65.5),
+        (186.0, 74.0),
+        (186.0, 172.0),
+        (182.5, 180.5),
+        (174.0, 184.0),
+        (156.0, 184.0),
+        (156.0, 242.0),
+        (130.0, 216.0),
+        (104.0, 242.0),
+        (104.0, 184.0),
+        (37.0, 184.0),
+        (28.5, 180.5),
+        (25.0, 172.0),
+        (25.0, 74.0),
+        (28.5, 65.5),
+        (37.0, 62.0),
+    ])
 }
 
-const FOLD: [Point; 8] =
-    [(18.7, 12.0), (17.6, 16.3), (15.6, 19.5), (12.7, 22.4), (9.0, 24.0), (5.8, 19.6), (5.8, 6.0), (13.7, 6.0)];
+fn prompt() -> Vec<Point> {
+    place(&[(42.0, 80.0), (72.0, 80.0), (102.0, 123.0), (72.0, 166.0), (42.0, 166.0), (72.0, 123.0), (42.0, 80.0)])
+}
+
+fn cursor() -> Vec<Point> {
+    place(&[(106.0, 144.0), (166.0, 144.0), (166.0, 166.0), (106.0, 166.0), (106.0, 144.0)])
+}
+
+/// The shadow of the card
+fn shadow() -> Vec<Point> {
+    place(&[(182.5, 65.5), (442.5, 325.5), (288.5, 440.5), (28.5, 180.5)])
+}
 
 fn inside(shape: &[Point], (x, y): Point) -> bool {
     let mut hit = false;
@@ -102,10 +123,12 @@ pub fn width(rows: u16) -> u16 {
 pub fn draw(buf: &mut Buffer, area: Rect, th: &Theme, ms: f32) {
     let unit = 24.0 / (area.height as f32 * 2.0);
     let left = 9.0 - area.width as f32 * unit / 2.0;
-    let (shield, badge, hole) = (shield(), badge(), hole());
+    let (shield, card, prompt, cursor, shadow) = (shield(), card(), prompt(), cursor(), shadow());
 
     let body = ease(750.0, 400.0, ms);
     let mark = ease(850.0, 400.0, ms);
+    // The cursor blinks once
+    let blink = (1450.0..1750.0).contains(&ms);
     if body > 0.0 && !th.mono() {
         // 3x3 samples per half block keep the edges smooth
         let pixel = |cx: u16, half: u16| {
@@ -117,8 +140,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, th: &Theme, ms: f32) {
                 );
                 let mut c = th.sky;
                 if inside(&shield, p) {
-                    c = blend(c, if inside(&FOLD, p) { SHADE } else { BLUE }, body);
-                    if inside(&badge, p) && !inside(&hole, p) {
+                    c = blend(c, if inside(&shadow, p) { SHADE } else { BLUE }, body);
+                    if inside(&prompt, p) || (inside(&cursor, p) && !blink) {
+                        c = blend(c, SHADE, mark);
+                    } else if inside(&card, p) {
                         c = blend(c, WHITE, mark);
                     }
                 }
@@ -149,7 +174,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, th: &Theme, ms: f32) {
         for p in section(&shield, 0.0, ease(0.0, 700.0, ms)) {
             dots.set(to_dot(p), color);
         }
-        for (shape, from) in [(&badge, 250.0), (&hole, 400.0)] {
+        for (shape, from) in [(&card, 250.0), (&prompt, 400.0), (&cursor, 500.0)] {
             if ms > from {
                 for p in section(shape, 0.0, ease(from, 550.0, ms)) {
                     dots.set(to_dot(p), color);
@@ -183,10 +208,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn badge_is_inside_the_shield_and_has_a_hole() {
-        assert!(inside(&shield(), (9.0, 14.0)) && inside(&badge(), (9.0, 14.0)));
-        assert!(inside(&hole(), (9.0, 8.75)));
-        assert!(!inside(&shield(), (-0.6, 23.0)));
+    fn everything_is_inside_the_shield() {
+        let (shield, card) = (shield(), card());
+        assert!(card.iter().all(|p| inside(&shield, *p)));
+        assert!(prompt().iter().chain(&cursor()).all(|p| inside(&card, *p)));
+        assert!(!inside(&shield, (-0.6, 23.0)));
     }
 
     #[test]
