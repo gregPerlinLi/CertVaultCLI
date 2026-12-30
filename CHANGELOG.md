@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.0.3
+
+- In the trust constellation, light runs from the selected star up to its root, link after link, and draws back when you select another one
+
 ## 4.0.2
 
 - The interface and all commands with several requests load much faster where the name server is slow: the address of the server is looked up once instead of before every request

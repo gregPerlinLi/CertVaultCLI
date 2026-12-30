@@ -234,7 +234,8 @@ pub fn draw_cross(
     }
 }
 
-/// `ms`: time since the page opened, stars light up tier by tier. `pulse`: seconds for the glow of expiring stars.
+/// `light`: how much of the link from a star to its issuer is lit. `ms`: time since the page opened, stars light up
+/// tier by tier. `pulse`: seconds for the glow of expiring stars.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     buf: &mut Buffer,
@@ -243,6 +244,7 @@ pub fn draw(
     stars: &[Star],
     cross: &[Cross],
     focus: Option<Body>,
+    light: &[(Body, f32)],
     ms: f32,
     pulse: f32,
 ) {
@@ -260,17 +262,15 @@ pub fn draw(
 
     let seen = |tier: u8| ((ms - tier as f32 * 110.0) / 420.0).clamp(0.0, 1.0);
     let center = |s: &Star| (((s.x - area.x) * 2 + 1) as f32, ((s.y - area.y) * 4 + 2) as f32);
-    let mut chain: Vec<Body> = Vec::new();
-    let mut next = focus.and_then(|f| stars.iter().find(|s| s.body == f));
-    while let Some(s) = next {
-        chain.push(s.body);
-        next = s.parent.and_then(|p| stars.iter().find(|q| q.body == Body::Ca(p)));
-    }
 
-    // The highlighted chain last, on top of the others
+    // The light last, on top of all links
     for hot in [false, true] {
         let mut dots = Dots::new(area);
-        for s in stars.iter().filter(|s| chain.contains(&s.body) == hot) {
+        for s in stars {
+            let lit = light.iter().find(|l| l.0 == s.body).map_or(0.0, |l| l.1);
+            if hot && lit == 0.0 {
+                continue;
+            }
             let Some(p) = s.parent.and_then(|p| stars.iter().find(|q| q.body == Body::Ca(p))) else { continue };
             let ((x0, y0), (x1, y1)) = (center(p), center(s));
             let dim = !matches!(s.phase, Phase::Live | Phase::Expiring);
@@ -283,6 +283,9 @@ pub fn draw(
                 }
                 let t = i as f32 / steps as f32;
                 let u = 1.0 - t;
+                if hot && u > lit {
+                    continue;
+                }
                 let mid = (x0 + x1) / 2.0;
                 let x = u * u * u * x0 + 3.0 * u * t * mid + t * t * t * x1;
                 let y = u * u * (1.0 + 2.0 * t) * y0 + t * t * (3.0 - 2.0 * t) * y1;
