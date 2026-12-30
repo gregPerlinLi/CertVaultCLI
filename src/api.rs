@@ -11,9 +11,11 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
+use ureq::unversioned::transport::DefaultConnector;
 
 use crate::completion;
 use crate::config::{self, Credential};
+use crate::dns;
 use crate::error::{Error, Kind, Result};
 use crate::lang::server_message;
 use crate::seal::Recipient;
@@ -167,6 +169,7 @@ impl Tokens {
 
 pub struct Client {
     agent: Agent,
+    dns: dns::Cached,
     pub url: String,
     credential: Mutex<Option<Credential>>,
     /// Credentials from the environment are never written to disk
@@ -175,22 +178,24 @@ pub struct Client {
 
 // ring builds for every target without a C toolchain of its own; the other provider would add post-quantum key exchange
 #[allow(deprecated)]
-fn agent() -> Agent {
+fn agent(dns: dns::Cached) -> Agent {
     // The roots of the system: the server itself often has a certificate of a private CA
     let tls = TlsConfig::builder()
         .root_certs(RootCerts::PlatformVerifier)
         .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .build();
-    Agent::config_builder()
+    let config = Agent::config_builder()
         .tls_config(tls)
+        // As many as the interface uses at once when it loads
+        .max_idle_connections_per_host(8)
         .http_status_as_error(false)
         .max_redirects(0)
         .max_redirects_will_error(false)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(60)))
         .user_agent(format!("CertVaultCLI/{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS))
-        .build()
-        .new_agent()
+        .build();
+    Agent::with_parts(config, DefaultConnector::default(), dns)
 }
 
 fn network(e: ureq::Error) -> Error {
@@ -263,7 +268,8 @@ pub fn decode(base64: &str) -> Result<Vec<u8>> {
 
 impl Client {
     pub fn new(url: String, credential: Option<Credential>, stored: bool) -> Self {
-        Self { agent: agent(), url, credential: Mutex::new(credential), stored }
+        let dns = dns::Cached::default();
+        Self { agent: agent(dns.clone()), dns, url, credential: Mutex::new(credential), stored }
     }
 
     /// A form post to an OAuth endpoint: the answer, or the error code
@@ -372,7 +378,10 @@ impl Client {
             }
             None => self.agent.run(request.body(String::new()).map_err(|e| Error::failed(e.to_string()))?),
         };
-        let mut response = sent.map_err(network)?;
+        let mut response = sent.map_err(|e| {
+            self.dns.forget();
+            network(e)
+        })?;
         let status = response.status().as_u16();
         let envelope: Envelope = response.body_mut().read_json().map_err(|_| {
             let url = &self.url;
