@@ -113,7 +113,7 @@ For GitLab CI, for example:
 
 ```yaml
 certificate:
-  image: ghcr.io/gregperlinli/cvcli:4.0.3
+  image: ghcr.io/gregperlinli/cvcli:4.0.4
   variables:
     CVCLI_SERVER: https://certvault.example.com
   script:

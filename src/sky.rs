@@ -180,7 +180,7 @@ pub fn draw_cross(
     th: &Theme,
     stars: &[Star],
     cross: &[Cross],
-    focus: Option<Body>,
+    light: &[[f32; 2]],
     ms: f32,
 ) {
     let shown = ((ms - 330.0) / 420.0).clamp(0.0, 1.0);
@@ -189,11 +189,15 @@ pub fn draw_cross(
     }
     let mut dots = Dots::new(area);
     let mut heads = Vec::new();
-    for c in cross {
+    for (n, c) in cross.iter().enumerate() {
         let find = |b: Body| stars.iter().find(|s| s.body == b);
         let (Some(from), Some(to)) = (find(c.from), find(c.to)) else { continue };
-        let hot = focus.is_some_and(|f| f == c.from || f == c.to);
-        let color = blend(th.well, th.accent, shown * if hot { 1.0 } else { 0.7 });
+        let [signer, signed] = light.get(n).copied().unwrap_or_default();
+        // `t`: place on the line, from the CA that signed
+        let color = |t: f32| {
+            let lit = (signer > 0.0 && t <= signer) || (signed > 0.0 && 1.0 - t <= signed);
+            blend(th.well, th.accent, shown * if lit { 1.0 } else { 0.7 })
+        };
         // In dots, which are about square
         let at = |s: &Star| (((s.x - area.x) * 2 + 1) as f32, ((s.y - area.y) * 4 + 2) as f32);
         let ((x0, y0), (x1, y1)) = (at(from), at(to));
@@ -215,7 +219,7 @@ pub fn draw_cross(
         let Some(end) = (0..=steps).rev().find(|&i| free(cell(point(i)))) else { continue };
         for i in (0..end).filter(|i| i / 5 % 2 == 0) {
             let (x, y) = point(i);
-            dots.set((x as i32, y as i32), color);
+            dots.set((x as i32, y as i32), color(i as f32 / end as f32));
         }
         let ((x, y), (tx, ty)) = (point(end), (x1, y1));
         let head = match ((tx - x).abs() > (ty - y).abs(), tx > x, ty > y) {
@@ -224,7 +228,7 @@ pub fn draw_cross(
             (false, _, true) => "▾",
             _ => "▴",
         };
-        heads.push((cell((x, y)), head, color));
+        heads.push((cell((x, y)), head, color(1.0)));
     }
     dots.paint(buf, th, true);
     for (at, head, color) in heads {
@@ -234,7 +238,7 @@ pub fn draw_cross(
     }
 }
 
-/// `light`: how much of the link from a star to its issuer is lit. `ms`: time since the page opened, stars light up
+/// `light`: how much of the link from a star to its issuer is lit, and of each cross-signing from both ends. `ms`: time since the page opened, stars light up
 /// tier by tier. `pulse`: seconds for the glow of expiring stars.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
@@ -244,7 +248,7 @@ pub fn draw(
     stars: &[Star],
     cross: &[Cross],
     focus: Option<Body>,
-    light: &[(Body, f32)],
+    (light, cross_light): (&[(Body, f32)], &[[f32; 2]]),
     ms: f32,
     pulse: f32,
 ) {
@@ -294,7 +298,7 @@ pub fn draw(
         }
         dots.paint(buf, th, true);
     }
-    draw_cross(buf, area, th, stars, cross, focus, ms);
+    draw_cross(buf, area, th, stars, cross, cross_light, ms);
 
     for s in stars {
         let shown = seen(s.tier);

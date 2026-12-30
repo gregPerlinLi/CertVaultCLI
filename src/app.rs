@@ -232,6 +232,8 @@ pub struct App {
     pub focus: Option<Body>,
     /// How much of the link from a star to its issuer is lit, 0..1, starting at the star
     pub light: Vec<(Body, f32)>,
+    /// The same for each cross-signing, from the CA that signed and from the one that was signed
+    pub cross_light: Vec<[f32; 2]>,
     light_at: Instant,
     /// Whether the constellation shows cross-signings
     pub show_cross: bool,
@@ -289,6 +291,7 @@ impl App {
             entry: 0,
             focus: None,
             light: Vec::new(),
+            cross_light: Vec::new(),
             light_at: now,
             came_from: None,
             show_cross: true,
@@ -416,6 +419,7 @@ impl App {
             .or_else(|| self.data.foreign.iter().position(|c| Some(&c.uuid) == focus.as_ref()).map(Body::Foreign));
         // The stars have new numbers
         self.light = self.lit_path().into_iter().map(|b| (b, 1.0)).collect();
+        self.cross_light = self.lit_cross();
         self.entry = self.entry.min(self.data.activity.len().saturating_sub(1));
         if first && !self.splash {
             self.page_since = Instant::now();
@@ -1529,8 +1533,19 @@ impl App {
         path
     }
 
+    /// Cross-signings light up from the end that is selected
+    fn lit_cross(&self) -> Vec<[f32; 2]> {
+        let lit = |b: Body| if self.focus == Some(b) { 1.0 } else { 0.0 };
+        self.data.cross.iter().map(|c| [lit(c.from), lit(c.to)]).collect()
+    }
+
     /// The light runs from the selected star to its root, link after link, and draws back when the selection moves on
     fn move_light(&mut self, by: f32) {
+        let cross = self.lit_cross();
+        self.cross_light.resize(cross.len(), [0.0; 2]);
+        for (lit, to) in self.cross_light.iter_mut().flatten().zip(cross.into_iter().flatten()) {
+            *lit = if to > *lit { (*lit + by).min(to) } else { (*lit - by).max(to) };
+        }
         let path = self.lit_path();
         for (body, lit) in &mut self.light {
             if !path.contains(body) {
@@ -1554,7 +1569,9 @@ impl App {
 
     fn light_moves(&self) -> bool {
         let path = self.lit_path();
-        self.light.len() != path.len() || self.light.iter().any(|l| l.1 < 1.0 || !path.contains(&l.0))
+        self.light.len() != path.len()
+            || self.light.iter().any(|l| l.1 < 1.0 || !path.contains(&l.0))
+            || self.cross_light != self.lit_cross()
     }
 
     /// Where the stars were drawn, from top to bottom
@@ -1748,6 +1765,22 @@ pub mod tests {
         a.focus = None;
         (0..3).for_each(|_| a.move_light(0.4));
         assert!(a.light.is_empty() && !a.light_moves());
+    }
+
+    #[test]
+    fn cross_signings_light_up_from_the_selected_end() {
+        let mut a = plain();
+        let (from, to) = (a.data.cross[0].from, a.data.cross[0].to);
+        a.focus = Some(to);
+        a.move_light(0.4);
+        assert_eq!(a.cross_light[0], [0.0, 0.4]);
+        assert!(a.light_moves());
+        (0..5).for_each(|_| a.move_light(0.4));
+        assert_eq!(a.cross_light[0], [0.0, 1.0]);
+        assert!(!a.light_moves());
+        a.focus = Some(from);
+        a.move_light(f32::INFINITY);
+        assert_eq!(a.cross_light[0], [1.0, 0.0]);
     }
 
     #[test]
