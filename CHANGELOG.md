@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.0.4
+
+- Cross-signings in the trust constellation light up and go dark the same way, starting at the selected CA
+
 ## 4.0.3
 
 - In the trust constellation, light runs from the selected star up to its root, link after link, and draws back when you select another one
