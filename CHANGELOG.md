@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.0.2
+
+- The interface and all commands with several requests load much faster where the name server is slow: the address of the server is looked up once instead of before every request
+
 ## 4.0.1
 
 - CertVault CLI has a logo of its own: the shield of CertVault with a certificate that is also a terminal window. The start screen of the interface shows it, and `cvcli.exe` has it as its icon

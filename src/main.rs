@@ -13,6 +13,7 @@ mod config;
 mod data;
 mod der;
 mod dialogs;
+mod dns;
 mod error;
 mod files;
 mod formats;
