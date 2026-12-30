@@ -113,7 +113,7 @@ sudo cvcli renew schedule
 
 ```yaml
 certificate:
-  image: ghcr.io/gregperlinli/cvcli:4.0.1
+  image: ghcr.io/gregperlinli/cvcli:4.0.2
   variables:
     CVCLI_SERVER: https://certvault.example.com
   script:
