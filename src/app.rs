@@ -23,6 +23,8 @@ use crate::{lang, login, x509};
 
 const SPLASH: Duration = Duration::from_millis(2300);
 const REFRESH: Duration = Duration::from_secs(120);
+/// For one link of the constellation to light up or go dark
+const LIGHT: Duration = Duration::from_millis(260);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -228,6 +230,9 @@ pub struct App {
     pub tool: usize,
     pub entry: usize,
     pub focus: Option<Body>,
+    /// How much of the link from a star to its issuer is lit, 0..1, starting at the star
+    pub light: Vec<(Body, f32)>,
+    light_at: Instant,
     /// Whether the constellation shows cross-signings
     pub show_cross: bool,
     /// The star the left arrow key came from, so the right one goes back to it
@@ -283,6 +288,8 @@ impl App {
             tool: 0,
             entry: 0,
             focus: None,
+            light: Vec::new(),
+            light_at: now,
             came_from: None,
             show_cross: true,
             search: String::new(),
@@ -407,6 +414,8 @@ impl App {
             .map(Body::Ca)
             .or_else(|| self.find_cert(focus.as_deref()).map(Body::Cert))
             .or_else(|| self.data.foreign.iter().position(|c| Some(&c.uuid) == focus.as_ref()).map(Body::Foreign));
+        // The stars have new numbers
+        self.light = self.lit_path().into_iter().map(|b| (b, 1.0)).collect();
         self.entry = self.entry.min(self.data.activity.len().saturating_sub(1));
         if first && !self.splash {
             self.page_since = Instant::now();
@@ -467,6 +476,10 @@ impl App {
             self.toast = None;
         }
         self.fetch_names();
+        // At most two frames at once, so the light does not jump after a pause
+        let passed = self.light_at.elapsed().as_secs_f32().min(0.066);
+        self.light_at = Instant::now();
+        self.move_light(if self.reduced { f32::INFINITY } else { passed / LIGHT.as_secs_f32() });
         let idle = self.pending == 0 && self.overlay.is_none() && self.client.is_some();
         if idle && self.loaded.is_some_and(|at| at.elapsed() > REFRESH) {
             self.reload();
@@ -490,6 +503,7 @@ impl App {
         let moving = self.splash
             || self.since(self.page_since) < 900.0
             || self.since(self.overlay_since) < 300.0
+            || self.light_moves()
             || matches!(&self.overlay, Some(Overlay::Form(f)) if f.task == Task::Issue && f.busy.is_some());
         if moving {
             Duration::from_millis(33)
@@ -1502,6 +1516,47 @@ impl App {
         parent.map(Body::Ca)
     }
 
+    /// The selected star and the CAs above it, each standing for the link to its issuer; the root has none
+    fn lit_path(&self) -> Vec<Body> {
+        let mut path = Vec::new();
+        let mut next = self.focus;
+        while let Some(body) = next.filter(|b| !path.contains(b)) {
+            next = self.issuer(body);
+            if next.is_some() {
+                path.push(body);
+            }
+        }
+        path
+    }
+
+    /// The light runs from the selected star to its root, link after link, and draws back when the selection moves on
+    fn move_light(&mut self, by: f32) {
+        let path = self.lit_path();
+        for (body, lit) in &mut self.light {
+            if !path.contains(body) {
+                *lit -= by;
+            }
+        }
+        self.light.retain(|l| l.1 > 0.0);
+        for body in path {
+            let i = self.light.iter().position(|l| l.0 == body).unwrap_or_else(|| {
+                self.light.push((body, 0.0));
+                self.light.len() - 1
+            });
+            let lit = &mut self.light[i].1;
+            *lit = (*lit + by).min(1.0);
+            // The next link starts when the light is halfway through this one
+            if *lit < 0.5 {
+                break;
+            }
+        }
+    }
+
+    fn light_moves(&self) -> bool {
+        let path = self.lit_path();
+        self.light.len() != path.len() || self.light.iter().any(|l| l.1 < 1.0 || !path.contains(&l.0))
+    }
+
     /// Where the stars were drawn, from top to bottom
     fn stars(&self) -> Vec<(Body, Rect)> {
         let star = |h: &(Rect, Action)| match h.1 {
@@ -1671,6 +1726,28 @@ pub mod tests {
         "qdx".chars().for_each(|c| press(&mut a, KeyCode::Char(c)));
         let Some(Overlay::Form(f)) = &a.overlay else { panic!("no dialog") };
         assert!(f.value(Id::Comment).ends_with("qdx") && !a.quit);
+    }
+
+    #[test]
+    fn light_runs_to_the_root_and_back() {
+        let mut a = plain();
+        let (cert, issuer, middle) = (Body::Cert(0), Body::Ca(3), Body::Ca(2));
+        a.focus = Some(cert);
+        a.move_light(0.4);
+        assert_eq!(a.light, [(cert, 0.4)]);
+        a.move_light(0.4);
+        assert_eq!(a.light, [(cert, 0.8), (issuer, 0.4)]);
+        (0..5).for_each(|_| a.move_light(0.4));
+        assert_eq!(a.light, [(cert, 1.0), (issuer, 1.0), (middle, 1.0)]);
+        assert!(!a.light_moves());
+        // What both have in common stays lit
+        a.focus = Some(Body::Cert(1));
+        a.move_light(0.4);
+        assert!(a.light_moves());
+        assert_eq!(a.light, [(cert, 0.6), (issuer, 1.0), (middle, 1.0), (Body::Cert(1), 0.4)]);
+        a.focus = None;
+        (0..3).for_each(|_| a.move_light(0.4));
+        assert!(a.light.is_empty() && !a.light_moves());
     }
 
     #[test]

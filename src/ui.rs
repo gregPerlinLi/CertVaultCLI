@@ -640,7 +640,7 @@ fn dashboard(p: &mut Painter, r: Rect, app: &App) {
         let stars = sky::layout(map, &app.data);
         let cross = if app.show_cross { &app.data.cross[..] } else { &[] };
         let pulse = if app.reduced { 0.0 } else { app.started.elapsed().as_secs_f32() };
-        sky::draw(p.buf, map, &th, &stars, cross, app.focus, app.since(app.page_since), pulse);
+        sky::draw(p.buf, map, &th, &stars, cross, app.focus, &app.light, app.since(app.page_since), pulse);
         for s in &stars {
             p.click(Rect::new(s.x.saturating_sub(1), s.y, 3, 1), Action::Focus(s.body));
         }
